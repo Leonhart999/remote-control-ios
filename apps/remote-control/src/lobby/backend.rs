@@ -1318,19 +1318,10 @@ impl Sh {
             (snap.me.parse().context("missing service identity")?, snap_primary_relays(&snap))
         };
         let plan = self.request_async(format!("dial\t{peer}")).await?;
-        let mut plan = crate::view::DialPlan::from_node(&plan)?;
-        plan.public = false;
-        plan.via.retain(|u| rc_net::net::public_index(u).is_none());
-        plan.own.retain(|u| rc_net::net::public_index(u).is_none());
-        let mut policy = plan.policy();
-        policy.public = false;
-        policy.own.retain(|u| rc_net::net::public_index(u).is_none());
-        let primary: Vec<_> = primary
-            .into_iter()
-            .filter(|u| rc_net::net::public_index(u).is_none())
-            .collect();
-        let key = WarmKey { device, policy, primary };
-        let link = self.outbound(key, true, false).await?;
+        let plan = crate::view::DialPlan::from_node(&plan)?;
+        let key = WarmKey { device, policy: plan.policy(), primary };
+        let reusable = self.confirms(&plan, device);
+        let link = self.outbound(key, true, reusable).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;
@@ -1342,10 +1333,28 @@ impl Sh {
             }
             _ => {
                 link.close_owned().await;
-                anyhow::bail!("could not reach the file peer");
+                return Err(rc_files::DialError::Transient("could not reach the file peer".into()).into());
             }
         };
-        Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof))
+        struct OwnedOutboundLease {
+            link: OutboundEndpoint,
+            rt: tokio::runtime::Handle,
+        }
+        impl Drop for OwnedOutboundLease {
+            fn drop(&mut self) {
+                if !self.link.borrowed {
+                    let link = self.link.clone();
+                    self.rt.spawn(async move { link.close_owned().await });
+                }
+            }
+        }
+        let lease: Arc<dyn std::any::Any + Send + Sync> = if link.borrowed {
+            self.outbound_users.clone()
+        } else {
+            Arc::new(OwnedOutboundLease { link: link.clone(), rt: self.rt.handle().clone() })
+        };
+        Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof)
+            .with_lease(lease))
     }
 
     fn stop_local(&self) {

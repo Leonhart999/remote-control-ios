@@ -1157,7 +1157,8 @@ pub(super) fn paint_files_panel(
             crate::files::Direction::Receive => tr("接收中", "Receiving"),
         };
         let detail = match job.phase {
-            crate::files::Phase::Preparing | crate::files::Phase::Transferring => {
+            crate::files::Phase::Preparing => tr("准备中…", "Preparing…").into(),
+            crate::files::Phase::Transferring => {
                 let mut line = format!("{dir_tag} · {}", job.progress_line());
                 if let Some(eta) = job.eta_secs {
                     if is_en() {
@@ -1168,11 +1169,7 @@ pub(super) fn paint_files_panel(
                 }
                 line
             }
-            crate::files::Phase::Reconnecting => format!(
-                "{} · {}",
-                tr("正在重连…", "Reconnecting…"),
-                job.progress_line()
-            ),
+            crate::files::Phase::Reconnecting => crate::view::reconnecting_file_line(job),
             crate::files::Phase::Cancelled => tr("已取消", "Cancelled").into(),
             crate::files::Phase::Failed => job
                 .error_message

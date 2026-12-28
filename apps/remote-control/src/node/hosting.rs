@@ -400,7 +400,22 @@ impl Node {
 enum FileAccess {
     Own,
     #[cfg(feature = "desktop")]
+    Session,
+    #[cfg(feature = "desktop")]
     Ask,
+}
+
+impl FileAccess {
+    fn satisfies(self, granted: Self) -> bool {
+        match (self, granted) {
+            (Self::Own, _) => true,
+            #[cfg(feature = "desktop")]
+            (Self::Session, Self::Session | Self::Ask) => true,
+            #[cfg(feature = "desktop")]
+            (Self::Ask, Self::Ask) => true,
+            _ => false,
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -467,7 +482,7 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlo
     let saved = st.store.get(&peer);
     let own = saved.is_some_and(|d| d.auto_accept);
     #[cfg(windows)]
-    let unlocked = desktop::session_locked(sh.opts.service) == Some(false) && desktop::user_desktop_shown();
+    let unlocked = desktop_unlocked();
     #[cfg(target_os = "macos")]
     let unlocked = desktop::user_desktop_shown();
     let sessions = sh.files.desktops.lock().unwrap();
@@ -482,13 +497,16 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlo
     });
     let viewing = sessions.values().any(|(id, _)| *id == peer);
     if viewing && controlled.is_none() { return Err(net::CLOSE_DENIED); }
+    let session = controlled.is_some() && active.is_some_and(|h| h.uses > 0);
     #[cfg(win_mac_desktop)]
-    let private = !own && unlocked && sh.privacy.is_active();
+    let private = !own && !session && unlocked && sh.privacy.is_active();
     #[cfg(linux_desktop)]
     let private = false;
     let busy = st.hosting.as_ref().is_some_and(|h| h.id != peer && h.uses > 0);
     let candidate = if own {
         Ok(FileAccess::Own)
+    } else if session {
+        Ok(FileAccess::Session)
     } else if saved.is_some() || sh.wanted(st, &peer) && st.peers.get(&peer).is_some_and(|p| p.met.is_some()) {
         Ok(FileAccess::Ask)
     } else {
@@ -779,6 +797,12 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         log!("file connection from {} closed (code {code}): {reason}", peer.fmt_short());
         conn.close(code.into(), reason.as_bytes());
     };
+    if let Err(e) = rc_net::net::wait_file_path_allowed(&conn, rc_net::net::FILE_PATH_UPGRADE_GRACE).await {
+        if !e.is::<iroh::endpoint::ConnectionError>() {
+            reject(conn.remote_id(), net::CLOSE_NO_DIRECT, rc_net::net::FILE_PATH_ERR);
+        }
+        return;
+    }
     let (peer, intent) = match file_device(&conn).await {
         Ok(peer) => peer,
         Err(_) => return reject(conn.remote_id(), net::CLOSE_NOT_MET, "invalid file identity"),
@@ -816,8 +840,9 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     let access = move || {
         let node = node.clone();
         async move {
-            let (access, st) = file_access(&node, peer).await.ok()?;
-            (access == grant).then_some(grant == FileAccess::Own && st.settings.lock_control)
+            let (access, st) = file_access(&node, peer).await?;
+            if !access.satisfies(grant) { return Err(net::CLOSE_DENIED); }
+            Ok(grant == FileAccess::Own && st.settings.lock_control)
         }
     };
     let (configured, _tracked) = {
@@ -868,7 +893,6 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access, on_complete).await {
         log!("file transfer from {}: {e:#}", peer.fmt_short());
-        reject(peer, net::CLOSE_DENIED, "file scope unavailable");
     }
 }
 
@@ -904,15 +928,12 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 
 /// Dial over this node's already-warm, authenticated endpoint.
 pub(super) async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
-    let ((addrs, mut relays), redial, file_lease) = {
+    let ((addrs, relays), redial, file_lease) = {
         let st = sh.st.lock().unwrap();
         // Same admission fence as the final renewal check, before taking an endpoint handle.
         let lease = (alpn == rc_proto::files::FILES_ALPN).then(|| sh.outbound_files.clone());
         (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial), lease)
     };
-    if alpn == rc_proto::files::FILES_ALPN {
-        relays.retain(|u| rc_net::net::public_index(u).is_none());
-    }
     rc_relay::tls::learn_all(&relays);
     let ep = sh.ep();
     let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], alpn, Duration::from_secs(15), || None).await;
@@ -937,6 +958,9 @@ pub(super) async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]
             Ok(c)
         }
         net::DialResult::Failed(e) if alpn == rc_proto::files::FILES_ALPN => Err(e.into()),
+        net::DialResult::TimedOut if alpn == rc_proto::files::FILES_ALPN => {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "file connection timed out").into())
+        }
         net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
             bail!(
                 "{}",

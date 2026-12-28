@@ -410,7 +410,7 @@ pub(super) async fn stats_loop(
         } else {
             None
         };
-        let StatsPanel { tone, badge, rows } = stats_panel(
+        let StatsPanel { tone, badge, mut rows } = stats_panel(
             is_en(),
             paused,
             stream,
@@ -429,8 +429,17 @@ pub(super) async fn stats_loop(
         } else {
             hint
         };
+        let file_error = sh.file_error.lock().unwrap().as_ref()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(8))
+            .map(|(_, message)| message.clone());
+        let file_label = tr("文件传输失败", "File transfer failed");
+        let file_failed = file_error.is_some();
+        if let Some(message) = file_error {
+            rows.insert(0, (file_label.into(), message));
+        }
         match shown {
             Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text.to_string(), [lines, rows].concat(), true),
+            None if file_failed => toolbar::update(toolbar::Tone::Bad, file_label.into(), rows, true),
             None => toolbar::update(tone, badge, rows, paused),
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);

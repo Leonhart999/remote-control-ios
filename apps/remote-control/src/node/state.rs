@@ -110,7 +110,10 @@ impl Shared {
         for c in self.meets.lock().unwrap().iter() {
             if abandoned(c.remote_id()) { c.close(0u32.into(), b"forgotten"); }
         }
-        for &id in st.peers.keys().filter(|&&id| abandoned(id)) {
+        let active_desktop = |id: EndpointId| st.hosting.as_ref().is_some_and(|h| {
+            h.id == id && h.uses > 0 && !h.cut.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        for &id in st.peers.keys().filter(|&&id| abandoned(id) && !active_desktop(id)) {
             self.files.disconnect(Some(id));
         }
     }

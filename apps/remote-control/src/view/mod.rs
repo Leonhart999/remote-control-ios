@@ -65,6 +65,15 @@ mod stats;
 pub(crate) use connection::DialPlan;
 use connection::{parse_dial_reply, run_inner};
 
+pub(crate) fn reconnecting_file_line(job: &crate::files::TransferJobSnapshot) -> String {
+    let mut line = format!("{} · {}", tr("重连中…", "Reconnecting…"), job.progress_line());
+    if let Some(reason) = &job.error_message {
+        line.push_str(" · ");
+        line.push_str(reason);
+    }
+    line
+}
+
 pub(crate) const DEFAULT_SIM_LOSS: f64 = 0.0;
 pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
 
@@ -396,7 +405,9 @@ struct Shared {
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
     /// Its endpoint (another one after a 线路 change).
-    active_ep: Mutex<crate::lobby::OutboundEndpoint>,
+    active_ep: Mutex<connection::ActiveEndpoint>,
+    /// Live dial candidates (direct addrs, relays) synced from `Route` for file transfers.
+    file_dial: Mutex<(Vec<std::net::SocketAddr>, Vec<iroh::RelayUrl>)>,
     reconnecting: AtomicBool,
     quit: AtomicBool,
     user_exit: AtomicBool,
@@ -421,6 +432,7 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
+    file_error: Mutex<Option<(Instant, String)>>,
     /// Viewer-side physical gamepad poller (active when not view-only).
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
@@ -430,6 +442,11 @@ struct Shared {
 }
 
 impl Shared {
+    pub(super) fn sync_route(&self, route: &connection::Route) {
+        *self.active_ep.lock().unwrap() = route.lease.clone();
+        *self.file_dial.lock().unwrap() = route.link.dial_parts(route.relay_only);
+    }
+
     fn leaving_voluntarily(&self, state: &WindowState) -> bool {
         state.closed.load(Ordering::Acquire) && (!self.quit.load(Ordering::Acquire) || self.user_exit.load(Ordering::Acquire))
     }
