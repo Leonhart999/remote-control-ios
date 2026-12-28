@@ -997,7 +997,7 @@ mod pointer_order {
     }
 
     #[test]
-    fn trackpad_brake_releases_drag_lock_once() {
+    fn trackpad_drag_releases_on_lift_without_extra_brake_up() {
         let c = Case::new("trackpad");
         let a = [(32000,32000)];
         let b = [(34000,32000)];
@@ -1006,11 +1006,11 @@ mod pointer_order {
         c.touch(Down, &a, 20);
         c.touch(Move, &b, 40);
         c.touch(Up, &b, 50);
-        assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move, Edge::Button(0,true), Edge::Move]);
+        assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move, Edge::Button(0,true), Edge::Move, Edge::Button(0,false)]);
         c.trace.borrow_mut().clear();
         for _ in 0..2 { c.route(|s, send| { s.brake(send); Ok(()) }, || {}).unwrap(); }
         assert_eq!(c.route(|s, send| s.tick(400, send), || {}).unwrap().next_deadline_ms, 0);
-        assert_eq!(*c.trace.borrow(), [Edge::Button(0,false)]);
+        assert!(c.trace.borrow().is_empty());
     }
 
     #[test]

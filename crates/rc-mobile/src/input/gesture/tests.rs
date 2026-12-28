@@ -312,7 +312,7 @@ fn pad_long_hold_is_right_click_but_motion_starts_drag() {
         ]
     );
 
-    // Holding 500ms then moving transitions to left-button drag (unified with Direct mode) + DragLock.
+    // Holding 500ms then moving transitions to left-button drag and releases immediately on lift.
     let mut h = Surface::new(Mode::Trackpad);
     let at = h.v.cursor;
     h.frame(0, &[a], &[]);
@@ -325,9 +325,8 @@ fn pad_long_hold_is_right_click_but_motion_starts_drag() {
     ));
     assert!(h.v.cursor.x > 0.5);
     h.frame(530, &[], &[a]);
-    assert!(h.a.is_empty()); // entered DragLock
-    h.tick(880);
     assert_eq!(h.a, [Action::LeftUp]);
+    assert_eq!(h.g.next_deadline(), None);
 }
 #[test]
 fn trackpad_movement_is_linear_across_distances_hover_and_zoom() {
@@ -839,12 +838,11 @@ fn lifting_or_replacing_a_drag_finger_releases_left_without_clicking() {
             assert!(matches!(h.a.last(), Some(Action::Cursor(_))));
             let other = [Contact { id: 9, ..moved }];
             h.frame(330, if replacement { &other } else { &[] }, &[moved]);
-            let deferred = mode == Mode::Trackpad && !replacement;
-            if deferred { assert!(h.a.is_empty()); } else { assert_eq!(h.a, [Action::LeftUp]); }
+            assert_eq!(h.a, [Action::LeftUp]);
             h.frame(340, &[], &[]);
             assert!(h.a.is_empty());
             h.tick(800);
-            if deferred { assert_eq!(h.a, [Action::LeftUp]); } else { assert!(h.a.is_empty()); }
+            assert!(h.a.is_empty());
         }
     }
 }
@@ -874,59 +872,25 @@ fn trackpad_pinch_zooms_viewport_and_emits_pinch_ended_on_lift_or_cancel() {
 }
 
 #[test]
-fn trackpad_drag_lock_resumes_within_350ms_and_releases_on_timeout_tap_brake_cancel() {
+fn trackpad_drag_releases_immediately_on_lift_and_next_move_moves_cursor() {
+    let mut h = Surface::new(Mode::Trackpad);
     let a = finger(3, 60., 60.);
     let b = finger(3, 80., 60.);
-    for end in ["timeout", "resume", "tap", "brake", "cancel", "multi", "pen", "late"] {
-        let mut h = Surface::new(Mode::Trackpad);
-        h.frame(0, &[a], &[]);
-        h.frame(5, &[], &[a]);
-        h.frame(10, &[a], &[]);
-        assert_eq!(h.a, [Action::LeftDown(h.v.cursor)]);
-        h.frame(15, &[b], &[]);
-        h.frame(20, &[], &[b]);
-        assert!(h.a.is_empty());
-        assert_eq!(h.g.next_deadline(), Some(370));
-        h.tick(369);
-        assert!(h.a.is_empty());
-        match end {
-            "timeout" => h.tick(370),
-            "brake" => h.g.brake(&mut |a| h.a.push(a)),
-            "cancel" => h.cancel(),
-            "multi" => h.frame(369, &[a, finger(4, 90., 60.)], &[]),
-            "pen" => {
-                h.pen(Pen { id: 2, phase: PenPhase::Down, at: ZERO, pressure: 1., tilt_x: 0, tilt_y: 0, flags: 0 });
-                assert!(matches!(h.a.pop(), Some(Action::Pen(_))));
-            }
-            "late" => h.frame(370, &[a], &[]),
-            _ => {
-                h.frame(369, &[a], &[]);
-                assert!(h.a.is_empty());
-                if end == "resume" {
-                    h.frame(380, &[b], &[]);
-                    assert!(matches!(h.a[..], [Action::Cursor(_)]));
-                    h.frame(385, &[], &[b]);
-                    assert!(h.a.is_empty());
-                    assert_eq!(h.g.next_deadline(), Some(735));
-                    h.tick(735);
-                } else { h.frame(382, &[], &[a]); }
-            }
-        }
-        assert_eq!(h.a, [Action::LeftUp], "{end}");
-        h.tick(900);
-        if end == "late" {
-            assert_eq!(h.a, [Action::Hold(Some(a.pos))], "{end}");
-        } else {
-            assert!(h.a.is_empty(), "{end}");
-        }
-        if end == "pen" {
-            h.pen(Pen { id: 2, phase: PenPhase::Up, at: ZERO, pressure: 0., tilt_x: 0, tilt_y: 0, flags: 0 });
-            assert!(matches!(h.a[..], [Action::Pen(_)]));
-            h.frame(910, &[a], &[]);
-            h.frame(920, &[b], &[]);
-            assert!(matches!(h.a[..], [Action::Cursor(_)]), "next touch after pen must not be ignored");
-        }
-    }
+    h.frame(0, &[a], &[]);
+    h.frame(5, &[], &[a]);
+    h.frame(10, &[a], &[]);
+    assert_eq!(h.a, [Action::LeftDown(h.v.cursor)]);
+    h.frame(15, &[b], &[]);
+    h.frame(20, &[], &[b]);
+    assert_eq!(h.a, [Action::LeftUp]);
+    assert_eq!(h.g.next_deadline(), None);
+    // Immediate subsequent touch moves the cursor freely without resuming drag.
+    h.frame(40, &[a], &[]);
+    assert!(h.a.is_empty());
+    h.frame(50, &[b], &[]);
+    assert!(matches!(h.a[..], [Action::Cursor(_)]));
+    h.frame(60, &[], &[b]);
+    assert!(h.a.is_empty());
 }
 
 #[test]

@@ -83,7 +83,6 @@ enum Stage {
     Held,
     Moving,
     DoubleDown,
-    ResumeDown,
     Drag,
 }
 #[derive(Debug)]
@@ -105,7 +104,7 @@ impl Single {
     fn unwind(&self, emit: &mut Emit<'_>) {
         match self.stage {
             Stage::Held => emit(Action::Hold(None)),
-            Stage::DoubleDown | Stage::ResumeDown | Stage::Drag => emit(Action::LeftUp),
+            Stage::DoubleDown | Stage::Drag => emit(Action::LeftUp),
             _ => {}
         }
     }
@@ -116,7 +115,6 @@ enum Active {
     Idle,
     Single(Single),
     Multi(Multi),
-    DragLock { until: u64 },
     Ignore,
 }
 #[derive(Debug, Clone, Copy)]
@@ -126,7 +124,6 @@ struct Tap {
     target: Point,
 }
 
-const DRAG_LOCK_MS: u64 = 350;
 const TRACKPAD_TAP_WINDOW_MS: u64 = 190;
 const TRACKPAD_TAP_MAX_MS: u64 = 220;
 const TRACKPAD_HOLD_MS: u64 = 500;
@@ -134,7 +131,6 @@ const TRACKPAD_QUICK_TAP_MS: u64 = 120;
 const TRACKPAD_MICRO_SLOP_DP: f32 = 3.5;
 const TRACKPAD_REPEAT_RADIUS_DP: f32 = 36.;
 const TRACKPAD_DRAG_START_DP: f32 = 4.;
-const TRACKPAD_RESUME_START_DP: f32 = 2.;
 
 /// One interpreter per input surface. Cancel it before switching mode or detaching that surface.
 #[derive(Debug)]
@@ -190,7 +186,6 @@ impl Gesture {
         match &self.active {
             Active::Single(s) if s.stage == Stage::Pending && s.remote && !s.brake =>
                 Some(s.ms.saturating_add(self.hold_delay())),
-            Active::DragLock { until } => Some(*until),
             _ if self.mode == Mode::Trackpad => self.tap.map(|t| t.ms.saturating_add(TRACKPAD_TAP_WINDOW_MS)),
             _ => None,
         }
@@ -213,13 +208,9 @@ impl Gesture {
         }
     }
 
-    pub fn brake(&mut self, emit: &mut dyn FnMut(Action)) {
+    pub fn brake(&mut self, _emit: &mut dyn FnMut(Action)) {
         self.fling = None;
         self.tap = None;
-        if matches!(self.active, Active::DragLock { .. }) {
-            self.active = Active::Idle;
-            emit(Action::LeftUp);
-        }
     }
 
     /// Rebase active pinch's cached lift when the host absorbs `ime_lift_y` into `pan.y` mid-gesture.
@@ -342,12 +333,6 @@ impl Gesture {
                     v.move_trackpad(d, self.cursor_scale, emit);
                 }
             }
-            Stage::ResumeDown if travel > TRACKPAD_RESUME_START_DP => {
-                s.stage = Stage::Drag;
-                if d != Point::default() {
-                    v.move_trackpad(d, self.cursor_scale, emit);
-                }
-            }
             Stage::Moving | Stage::Drag if delta != Point::default() => {
                 if !direct {
                     v.move_trackpad(delta, self.cursor_scale, emit);
@@ -407,8 +392,7 @@ impl Gesture {
                     });
                 }
             }
-            Stage::Drag if !direct => return Active::DragLock { until: ms.saturating_add(DRAG_LOCK_MS) },
-            Stage::Drag | Stage::ResumeDown => emit(Action::LeftUp),
+            Stage::Drag => emit(Action::LeftUp),
             Stage::Moving
                 if direct
                     && v.zoom > 1.02
@@ -440,20 +424,6 @@ impl Gesture {
             return;
         }
         let mut active = std::mem::take(&mut self.active);
-        if let Active::DragLock { until } = active {
-            if ms < until && pressed.len() < 2 {
-                self.active = if let [first] = pressed {
-                    let mut s = self.begin(*first, ms, v, true, emit);
-                    s.stage = Stage::ResumeDown;
-                    Active::Single(s)
-                } else {
-                    active
-                };
-                return;
-            }
-            emit(Action::LeftUp);
-            active = Active::Idle;
-        }
         if matches!(active, Active::Idle) {
             let Some(first) = pressed.first() else { return };
             active = Active::Single(self.begin(*first, ms, v, pressed.len() == 1, emit));
@@ -520,9 +490,6 @@ impl Gesture {
         if self.mode == Mode::Trackpad && self.tap.is_some_and(|t| ms - t.ms >= TRACKPAD_TAP_WINDOW_MS) {
             self.flush(emit);
         }
-        if matches!(self.active, Active::DragLock { until } if ms >= until) {
-            self.brake(emit);
-        }
         let mut active = std::mem::take(&mut self.active);
         if let Active::Single(s) = &mut active {
             self.hold(s, ms, emit);
@@ -544,7 +511,7 @@ impl Gesture {
         match p.phase {
             PenPhase::Down if self.pen.is_none() => {
                 self.flush(emit);
-                let busy = !matches!(self.active, Active::Idle | Active::DragLock { .. });
+                let busy = !matches!(self.active, Active::Idle);
                 self.cancel(emit);
                 if busy {
                     self.active = Active::Ignore;
@@ -564,7 +531,6 @@ impl Gesture {
         match std::mem::take(&mut self.active) {
             Active::Single(s) => s.unwind(emit),
             Active::Multi(mut m) => m.cancel(emit),
-            Active::DragLock { .. } => emit(Action::LeftUp),
             _ => {}
         }
         if let Some(p) = self.pen.take() {
