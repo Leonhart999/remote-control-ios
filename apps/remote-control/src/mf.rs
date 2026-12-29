@@ -12,7 +12,8 @@ use windows::{
         Media::MediaFoundation::{
             ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
             IMFTransform, MFMediaType_Video,
-            MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_SET_D3D_MANAGER,
+            MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute,
+            MFT_MESSAGE_SET_D3D_MANAGER,
             MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC,
         },
         System::{
@@ -241,14 +242,18 @@ pub fn find_mfts(category: GUID, flags: MFT_ENUM_FLAG, input: GUID, output: GUID
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: input };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: output };
         let api = MfApi::get()?;
-        let attrs: IMFAttributes = com(|out| (api.attributes)(out, 1)).context("MFCreateAttributes")?;
-        if let Some(luid) = luid {
+        let attrs = if let Some(luid) = luid {
+            let attrs: IMFAttributes = com(|out| (api.attributes)(out, 1)).context("MFCreateAttributes")?;
             let b = std::slice::from_raw_parts(&luid as *const LUID as *const u8, size_of::<LUID>());
             attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, b)?;
-        }
+            Some(attrs)
+        } else {
+            None
+        };
         let mut pp: *mut *mut c_void = std::ptr::null_mut();
         let mut n = 0u32;
-        (api.enum_mfts)(category, flags.0 as u32, &input, &output, attrs.as_raw(), &mut pp, &mut n).ok().context("MFTEnum2")?;
+        let filter = attrs.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw);
+        (api.enum_mfts)(category, flags.0 as u32, &input, &output, filter, &mut pp, &mut n).ok().context("MFTEnum2")?;
         anyhow::ensure!(n == 0 || !pp.is_null(), "MFTEnum2 returned a count without an array");
         let mut out = Vec::new();
         for i in 0..n as usize {
@@ -262,17 +267,38 @@ pub fn find_mfts(category: GUID, flags: MFT_ENUM_FLAG, input: GUID, output: GUID
     }
 }
 
-pub fn friendly_name(a: &IMFActivate) -> String {
+fn activation_string(a: &IMFActivate, key: &GUID) -> Option<String> {
     unsafe {
         let mut p = PWSTR::null();
-        let mut len = 0u32;
-        if a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut p, &mut len).is_err() {
-            return "unknown".into();
-        }
-        let s = p.to_string().unwrap_or_default();
+        let mut len = 0;
+        a.GetAllocatedString(key, &mut p, &mut len).ok()?;
+        let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
     }
+}
+
+pub fn friendly_name(a: &IMFActivate) -> String {
+    activation_string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "unknown".into())
+}
+
+pub fn matches_vendor(a: &IMFActivate, vendor: u32) -> bool {
+    let id = activation_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+    vendor_matches(vendor, id.as_deref(), &friendly_name(a))
+}
+
+fn vendor_matches(vendor: u32, id: Option<&str>, name: &str) -> bool {
+    // A registered PCI vendor ID takes precedence over the display name.
+    if let Some(id) = id {
+        return id.eq_ignore_ascii_case(&format!("VEN_{vendor:04X}"));
+    }
+    let token = match vendor {
+        0x10de => "NVIDIA",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        _ => return false,
+    };
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case(token))
 }
 
 /// Removes CBR filler data NAL units (H.264 type 12, HEVC type 38) from an Annex B
@@ -419,6 +445,25 @@ pub fn has_idr(b: &[u8], codec: Codec) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encoder_vendor_id_is_authoritative() {
+        use super::vendor_matches;
+        assert!(vendor_matches(0x10de, Some("ven_10De"), "Hardware Encoder"));
+        assert!(!vendor_matches(0x8086, Some("VEN_10DE"), "Intel H.264 Encoder"));
+        assert!(!vendor_matches(0x1002, Some("VEN_10020"), "AMD H.264 Encoder"));
+    }
+
+    #[test]
+    fn absent_vendor_id_requires_a_matching_name_token() {
+        use super::vendor_matches;
+        assert!(vendor_matches(0x8086, None, "Intel® Quick Sync Video H.264 Encoder MFT"));
+        assert!(vendor_matches(0x1002, None, "AMD-H264 Encoder"));
+        assert!(vendor_matches(0x10de, None, "nvidia H.264 Encoder MFT"));
+        assert!(!vendor_matches(0x8086, None, "NVIDIA H.264 Encoder MFT"));
+        assert!(!vendor_matches(0x8086, None, "Intelligent Encoder"));
+        assert!(!vendor_matches(0xffff, None, "unknown"));
+    }
+
     #[test]
     fn hevc444_sps_chroma() {
         // Prefixes of libx265 8-bit SPS units for the same 64x64 synthetic blue frame.

@@ -451,9 +451,9 @@ impl Capture {
     }
 
     /// Grabs directly from `wgc::Agent` without copying into `self.image`.
-    pub fn grab_agent_with(&mut self, timeout_ms: u32, on_slot: impl FnMut(usize)) -> Option<Result<Grab>> {
+    pub fn grab_agent_with(&mut self, gpu: &Gpu, timeout_ms: u32, on_slot: impl FnMut(usize)) -> Option<Result<Grab>> {
         match &self.src {
-            Source::Agent(a) => Some(a.grab_with(timeout_ms, on_slot)),
+            Source::Agent(a) => Some(a.grab_with(gpu, timeout_ms, on_slot)),
             _ => None,
         }
     }
@@ -462,9 +462,9 @@ impl Capture {
     /// image, so the last one is used again. With `wgc::Agent` straight from
     /// its slot (`on_slot`, as in `grab_agent_with`), else it is still in
     /// `image`. False if there is none (a new one comes with the next update).
-    pub fn again(&self, on_slot: impl FnOnce(usize)) -> bool {
+    pub fn again(&self, gpu: &Gpu, on_slot: impl FnOnce(usize)) -> bool {
         match &self.src {
-            Source::Agent(a) => a.again_with(on_slot),
+            Source::Agent(a) => a.again_with(gpu, on_slot),
             _ => false,
         }
     }

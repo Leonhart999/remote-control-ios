@@ -93,6 +93,8 @@ mod popout_link;
 #[cfg_attr(target_os = "linux", path = "linux/privacy.rs")]
 mod privacy;
 #[cfg(windows)]
+mod nvenc;
+#[cfg(windows)]
 mod qsv;
 mod quality;
 #[cfg(windows)]

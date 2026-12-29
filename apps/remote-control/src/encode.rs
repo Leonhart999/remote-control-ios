@@ -13,7 +13,10 @@ use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Graphics::{
+            Direct3D11::{ID3D11Device, ID3D11Texture2D},
+            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4},
+        },
         Media::MediaFoundation::*,
         System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
     },
@@ -156,6 +159,7 @@ struct SwMfEncoder {
 enum Backend {
     Mf(MfEncoder),
     Qsv(Box<crate::qsv::QsvEncoder>),
+    Nvenc(Box<crate::nvenc::NvencEncoder>),
     SwMf(SwMfEncoder),
     OpenH264(Box<cpu::CpuEncoder>),
 }
@@ -177,13 +181,24 @@ pub struct Encoder {
 
 /// Hardware encoders for `codec` on the adapter with `luid`, best first.
 fn find_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>> {
-    mf::find_mfts(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        MFVideoFormat_NV12,
-        codec.subtype(),
-        Some(luid),
-    )
+    let enumerate = |filter| mf::find_mfts(
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFVideoFormat_NV12, codec.subtype(), filter,
+    );
+    let list = enumerate(Some(luid))?;
+    if !list.is_empty() { return Ok(list); }
+
+    crate::log!("{} hardware MFT enumeration empty for LUID {luid:?}; checking global candidates", codec.name());
+    let vendor = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).context("resolve hardware encoder adapter LUID")?;
+        adapter.GetDesc1()?.VendorId
+    };
+    let mut global = enumerate(None)?;
+    let total = global.len();
+    global.retain(|a| mf::matches_vendor(a, vendor));
+    crate::log!("{} global hardware MFTs: {} of {total} match vendor {vendor:#06x}", codec.name(), global.len());
+    Ok(global)
 }
 
 /// Synchronous software H.264 encoders (Windows built-in Microsoft H264 Encoder MFT).
@@ -205,6 +220,8 @@ pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
     }
     let name = if crate::qsv::is_available(luid) {
         Some(format!("Intel QSV {} (oneVPL)", codec.name()))
+    } else if crate::nvenc::is_available(luid) {
+        Some(format!("NVIDIA NVENC {}", codec.name()))
     } else {
         mf::init_thread().ok()?;
         find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)
@@ -334,21 +351,59 @@ impl Encoder {
                 }
             }
         }
+        if extra.is_empty() && crate::nvenc::is_available(luid) {
+            match crate::nvenc::NvencEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
+                Ok(nvenc) => {
+                    let name = nvenc.name.clone();
+                    let format = nvenc.format;
+                    let bitrate = nvenc.bitrate;
+                    let yuv444 = opts.yuv444 && nvenc.yuv444();
+                    return Ok(Encoder {
+                        backend: Backend::Nvenc(Box::new(nvenc)),
+                        normalizer: BitstreamNormalizer::new(format, &[]),
+                        name,
+                        format,
+                        yuv444,
+                        pending_444: yuv444,
+                        bitrate,
+                        rekeys_on_rate_change: false,
+                    });
+                }
+                Err(e) => {
+                    crate::log!("NVENC {} unavailable ({e:#}); falling back to Media Foundation", opts.codec.name());
+                }
+            }
+        }
         mf::init_thread()?;
         let list = find_encoders(luid, opts.codec)?;
-        let untrusted_intel_hevc = |a: &IMFActivate| {
-            opts.codec == Codec::Hevc
-                && !opts.allow_untrusted_hevc
-                && (crate::qsv::is_intel_adapter(luid) || mf::friendly_name(a).contains("Intel"))
-        };
-        let Some(act) = list.iter().find(|a| !untrusted_intel_hevc(a)) else {
-            if list.is_empty() {
-                bail!("no hardware {} encoder on this graphics adapter", opts.codec.name());
-            }
+        if list.is_empty() { bail!("no hardware {} encoder on this graphics adapter", opts.codec.name()); }
+        let trusted_only = opts.codec == Codec::Hevc && !opts.allow_untrusted_hevc;
+        if trusted_only && crate::qsv::is_intel_adapter(luid) {
             bail!("refusing untrusted Intel Media Foundation HEVC MFT");
-        };
-        let name = mf::friendly_name(act);
-        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(&name, fps));
+        }
+        let mut last_error = None;
+        for act in list {
+            let name = mf::friendly_name(&act);
+            if trusted_only && name.contains("Intel") { continue; }
+            match Self::activate_mf(&act, &name, device, width, height, fps, bitrate, opts, extra) {
+                Ok(encoder) => return Ok(encoder),
+                Err(err) => {
+                    let err = err.context(format!("hardware {} encoder {name}", opts.codec.name()));
+                    crate::log!("MFT initialization failed: {err:#}");
+                    let _ = unsafe { act.ShutdownObject() };
+                    last_error = Some(err);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("refusing untrusted Intel Media Foundation HEVC MFT")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_mf(
+        act: &IMFActivate, name: &str, device: &ID3D11Device, width: u32, height: u32,
+        fps: u32, bitrate: u32, opts: EncOptions, extra: &[(&'static str, GUID, u64)],
+    ) -> Result<Encoder> {
+        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(name, fps));
         let intel_default_vbv = opts.vbv_frames.is_none() && name.contains("Intel");
         unsafe {
             let mft: IMFTransform = act.ActivateObject().context("ActivateObject")?;
@@ -385,7 +440,7 @@ impl Encoder {
             let scenario =
                 hint(opts.scenario_hint, &CODECAPI_AVScenarioInfo, eAVScenarioInfo_DisplayRemoting.0 as u32);
             crate::log!("encoder hints: one temporal layer {layers}, desktop streaming {scenario}");
-            let speed = opts.speed.unwrap_or_else(|| default_speed(&name, fps)).min(100);
+            let speed = opts.speed.unwrap_or_else(|| default_speed(name, fps)).min(100);
             match mf::set_u32(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, speed) {
                 Ok(()) => crate::log!("encoder quality-vs-speed set to {speed}"),
                 Err(e) => crate::log!("encoder ignores quality-vs-speed: {e}"),
@@ -429,8 +484,8 @@ impl Encoder {
             input.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
             mft.SetInputType(0, &input, 0).context("SetInputType")?;
 
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).context("BEGIN_STREAMING")?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).context("START_OF_STREAM")?;
             let normalizer = mft_normalizer(&mft, opts.codec);
             let ev = CreateEventW(None, false, false, PCWSTR::null()).context("CreateEventW")?;
             let event_slot = Arc::new(EventSlot { ev: EventHandle(ev), result: Mutex::new(None) });
@@ -456,7 +511,7 @@ impl Encoder {
             Ok(Encoder {
                 backend: Backend::Mf(mf_enc),
                 normalizer,
-                name,
+                name: name.to_owned(),
                 format: opts.codec,
                 yuv444,
                 pending_444: yuv444,
@@ -587,6 +642,10 @@ impl Encoder {
                 q.set_bitrate(bps);
                 self.bitrate = q.bitrate;
             }
+            Backend::Nvenc(n) => {
+                n.set_bitrate(bps);
+                self.bitrate = n.bitrate;
+            }
             Backend::Mf(m) => {
                 if mf::set_u32(&m.codec, &CODECAPI_AVEncCommonMeanBitRate, bps).is_ok() {
                     self.bitrate = bps;
@@ -617,6 +676,7 @@ impl Encoder {
         match &mut self.backend {
             Backend::OpenH264(cpu) => cpu.request_key(),
             Backend::Qsv(q) => q.request_key(),
+            Backend::Nvenc(n) => n.request_key(),
             Backend::Mf(m) => m.key_next = KeyRequest::Pending,
             Backend::SwMf(s) => s.key_next = KeyRequest::Pending,
         }
@@ -627,7 +687,7 @@ impl Encoder {
         match &self.backend {
             Backend::Mf(m) => Some(&m.codec),
             Backend::SwMf(s) => s.codec.as_ref(),
-            Backend::Qsv(_) | Backend::OpenH264(_) => None,
+            Backend::Qsv(_) | Backend::Nvenc(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -636,7 +696,7 @@ impl Encoder {
     pub fn max_bitrate(&self) -> Option<u32> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.max_bitrate()),
-            Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
+            Backend::Nvenc(_) | Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -644,7 +704,7 @@ impl Encoder {
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
-            Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
+            Backend::Nvenc(_) | Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -663,7 +723,7 @@ impl Encoder {
     pub fn has_pending_output(&self) -> bool {
         match &self.backend {
             Backend::Mf(m) => m.has_pending_output(),
-            Backend::Qsv(_) | Backend::SwMf(_) | Backend::OpenH264(_) => false,
+            Backend::Qsv(_) | Backend::Nvenc(_) | Backend::SwMf(_) | Backend::OpenH264(_) => false,
         }
     }
 
@@ -672,7 +732,7 @@ impl Encoder {
     pub fn poll_output(&mut self, timeout: Duration) -> Result<Option<Encoded>> {
         let output = match &mut self.backend {
             Backend::Mf(m) => m.poll_output(timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
-            Backend::Qsv(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
+            Backend::Qsv(_) | Backend::Nvenc(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         };
         self.check_output(output)
     }
@@ -682,6 +742,7 @@ impl Encoder {
     pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
         let output = match &mut self.backend {
             Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
+            Backend::Nvenc(n) => n.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
             Backend::Mf(m) => m.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
             Backend::SwMf(_) | Backend::OpenH264(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
         };
@@ -702,7 +763,7 @@ impl Encoder {
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() { bail!("{}: no output within {timeout:?}", self.name); }
-            let wait = if matches!(self.backend, Backend::Qsv(_)) { rem } else { rem.min(Duration::from_millis(200)) };
+            let wait = if matches!(self.backend, Backend::Qsv(_) | Backend::Nvenc(_)) { rem } else { rem.min(Duration::from_millis(200)) };
             let output = if self.has_pending_output() { self.poll_output(wait)? } else { self.encode(tex, wait)? };
             if let Some(frame) = output { return Ok(frame); }
         }

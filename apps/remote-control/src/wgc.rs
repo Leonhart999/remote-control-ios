@@ -6,8 +6,9 @@
 //! WGC does not start as SYSTEM (0x80070424) and cannot see the Winlogon
 //! desktop (lock, login and UAC screens). So the service's helper (SYSTEM)
 //! runs `remote-control capture-agent` as the console user, which captures
-//! and hands every frame over in a texture shared on the graphics card,
-//! guarded by a keyed mutex (key 0: the agent's turn, 1: the helper's). On
+//! and hands every frame over in textures shared on the graphics card,
+//! guarded by a shared D3D11.4 fence when available (with a keyed-mutex
+//! fallback). On
 //! Winlogon the helper duplicates with DXGI as before (`capture`).
 //!
 //! Measured on a laptop (2880x1920, 120 Hz, 2026-11-19) with an animated
@@ -33,11 +34,11 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, S_OK, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_ALL, HANDLE, HWND, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
             Direct3D11::{
-                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
-                ID3D11Device1, ID3D11Texture2D,
+                D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+                D3D11_TEXTURE2D_DESC, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::DXGI_FORMAT_R16G16B16A16_FLOAT, CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_SHARED_RESOURCE_READ,
@@ -279,7 +280,7 @@ impl Wgc {
     /// Waits up to `timeout_ms` for a new frame and copies it into `image`.
     pub fn grab(&self, gpu: &Gpu, image: &ID3D11Texture2D, timeout_ms: u32) -> Result<Grab> {
         self.grab_with(timeout_ms, |tex| {
-            unsafe { gpu.ctx.CopyResource(image, tex) };
+            unsafe { gpu.ctx.CopyResource(image, tex); gpu.ctx.Flush() };
             Ok(())
         })
     }
@@ -312,6 +313,7 @@ const TEXTURE: u32 = 1; // a: the shared handle in the agent, b: width | height 
 const FRAME: u32 = 2; // a: when it was captured (QPC)
 const RESIZED: u32 = 3; // the display changed size; the agent ends
 const FAILED: u32 = 4; // a: HRESULT bits or zero; b: 1 for an empty WGC item
+const FENCES: u32 = 5; // a: producer fence handle, b: consumer fence handle
 
 /// How long the agent waits for a frame before looking for a new target.
 const COMMAND_POLL_MS: u32 = 30;
@@ -367,10 +369,37 @@ impl Msg {
     }
 }
 
+fn release(km: &IDXGIKeyedMutex, key: u64) {
+    let hr = unsafe { (Interface::vtable(km).ReleaseSync)(Interface::as_raw(km), key) };
+    if hr != S_OK {
+        log!("wgc: keyed-mutex ReleaseSync({key}) failed HRESULT=0x{:08X}", hr.0 as u32);
+    }
+}
+
 /// Takes the keyed mutex at `key`. Its WAIT_TIMEOUT is a success code: only
 /// S_OK means it is ours.
-fn acquire(km: &IDXGIKeyedMutex, key: u64, ms: u32) -> bool {
-    unsafe { (Interface::vtable(km).AcquireSync)(Interface::as_raw(km), key, ms) == S_OK }
+fn acquire(km: &IDXGIKeyedMutex, key: u64, ms: u32) -> windows::core::HRESULT {
+    let hr = unsafe { (Interface::vtable(km).AcquireSync)(Interface::as_raw(km), key, ms) };
+    if hr != S_OK && hr.0 as u32 != WAIT_TIMEOUT.0 {
+        log!("wgc: keyed-mutex AcquireSync({key}) failed HRESULT=0x{:08X}", hr.0 as u32);
+    }
+    hr
+}
+
+fn signal(ctx: &ID3D11DeviceContext4, fence: &ID3D11Fence, value: u64, side: &str) -> Result<()> {
+    let result = unsafe { ctx.Signal(fence, value) };
+    if let Err(e) = &result {
+        log!("wgc: {side} fence Signal({value}) failed: {e}");
+    }
+    result.with_context(|| format!("WGC {side} fence Signal({value})"))
+}
+
+fn wait(ctx: &ID3D11DeviceContext4, fence: &ID3D11Fence, value: u64, side: &str) -> Result<()> {
+    let result = unsafe { ctx.Wait(fence, value) };
+    if let Err(e) = &result {
+        log!("wgc: {side} fence Wait({value}) failed: {e}");
+    }
+    result.with_context(|| format!("WGC {side} fence Wait({value})"))
 }
 
 fn attached_monitor(output: &IDXGIOutput1, expected: &str) -> Result<HMONITOR> {
@@ -545,6 +574,47 @@ impl Drop for SharedHandle {
     }
 }
 
+struct ProducerFences {
+    prod: ID3D11Fence,
+    cons: ID3D11Fence,
+    prod_handle: SharedHandle,
+    cons_handle: SharedHandle,
+    ctx4: ID3D11DeviceContext4,
+    slot_seq: [u64; RING],
+    next_seq: u64,
+}
+
+impl ProducerFences {
+    fn new(gpu: &Gpu) -> Result<Option<Self>> {
+        let Ok(dev5) = gpu.device.cast::<ID3D11Device5>() else { return Ok(None) };
+        let Ok(ctx4) = gpu.ctx.cast::<ID3D11DeviceContext4>() else { return Ok(None) };
+        let mut prod: Option<ID3D11Fence> = None;
+        let mut cons: Option<ID3D11Fence> = None;
+        unsafe {
+            dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut prod)?;
+            dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut cons)?;
+        }
+        let Some(prod) = prod else { return Ok(None) };
+        let Some(cons) = cons else { return Ok(None) };
+        let prod_handle = SharedHandle(unsafe { prod.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())? });
+        let cons_handle = SharedHandle(unsafe { cons.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())? });
+        Ok(Some(Self {
+            prod,
+            cons,
+            prod_handle,
+            cons_handle,
+            ctx4,
+            slot_seq: [0; RING],
+            next_seq: 1,
+        }))
+    }
+}
+
+fn ring_texture_flags(fenced: bool) -> u32 {
+    let sharing = if fenced { D3D11_RESOURCE_MISC_SHARED } else { D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX };
+    (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | sharing).0 as u32
+}
+
 /// Streams one target until the helper names another (returned) or the
 /// capture or the helper is gone (`None`).
 fn serve_target(
@@ -557,10 +627,23 @@ fn serve_target(
     let (w, h, fp16) = (wgc.width, wgc.height, wgc.fp16);
     let orig_luid = gpu.as_ref().expect("set by open_target").luid;
     let mut ring = Vec::with_capacity(RING);
+    let mut fences = {
+        let g = gpu.as_ref().expect("set by open_target");
+        match ProducerFences::new(g) {
+            Ok(f) => f,
+            Err(e) => {
+                log!("wgc: shared fence setup unavailable; using keyed mutex ring: {e:#}");
+                None
+            }
+        }
+    };
+    if let Some(f) = &fences {
+        Msg { kind: FENCES, slot: 0, a: f.prod_handle.0.0 as u64, b: f.cons_handle.0.0 as u64 }.write(out)?;
+    }
     {
         let g = gpu.as_ref().expect("set by open_target");
+        let misc = ring_texture_flags(fences.is_some());
         for slot in 0..RING {
-            let misc = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
             let t = if fp16 {
                 crate::capture::fp16_texture(g, w, h, misc).context("shared-texture-fp16")?
             } else {
@@ -572,14 +655,13 @@ fn serve_target(
             let shared = SharedHandle(shared_h);
             let size = w as u64 | (h as u64) << 32;
             Msg { kind: TEXTURE, slot: slot as u32, a: shared.0.0 as u64, b: size }.write(out)?;
-            let km = t.cast::<IDXGIKeyedMutex>().context("shared-mutex")?;
+            let km = if fences.is_none() { Some(t.cast::<IDXGIKeyedMutex>().context("shared-mutex")?) } else { None };
             ring.push((t, km, shared));
         }
     }
     let mut wgc = Some(wgc);
     let mut fps = None;
     let mut next = 0;
-    let mut last_slot: Option<usize> = None;
     loop {
         let (open_next, paused, update) = drain_agent_cmds(cmds.try_iter());
         if let Some((f, r)) = update {
@@ -620,31 +702,32 @@ fn serve_target(
         let g = gpu.as_ref().expect("set by open_target");
         let active = wgc.as_ref().expect("active while unpaused");
         let mut sent_slot = None;
+        let mut fence_error = None;
         let at = match active.grab_with(COMMAND_POLL_MS, |tex| {
-            // Prefer a free slot the helper has returned (key 0).
-            if let Some(slot) = (0..RING).map(|k| (next + k) % RING).find(|&s| acquire(&ring[s].1, 0, 0)) {
-                unsafe {
-                    g.ctx.CopyResource(&ring[slot].0, tex);
-                    let _ = ring[slot].1.ReleaseSync(1);
-                }
-                sent_slot = Some(slot);
-            } else if let Some(slot) = last_slot {
-                // Ring is full (helper paused or behind): overwrite the newest
-                // pending slot in-place under key 1 without emitting a duplicate
-                // FRAME message so resuming immediately encodes the live frame.
-                if acquire(&ring[slot].1, 1, 0) {
-                    unsafe {
-                        g.ctx.CopyResource(&ring[slot].0, tex);
-                        let _ = ring[slot].1.ReleaseSync(1);
+            if let Some(f) = fences.as_mut() {
+                let completed = unsafe { f.cons.GetCompletedValue() };
+                if let Some(slot) = (0..RING).map(|k| (next + k) % RING)
+                    .find(|&s| f.slot_seq[s] == 0 || completed >= f.slot_seq[s])
+                {
+                    let seq = f.next_seq;
+                    f.next_seq = f.next_seq.wrapping_add(1).max(1);
+                    unsafe { g.ctx.CopyResource(&ring[slot].0, tex) };
+                    if let Err(e) = signal(&f.ctx4, &f.prod, seq, "producer") {
+                        fence_error = Some(e);
+                    } else {
+                        unsafe { g.ctx.Flush() };
+                        f.slot_seq[slot] = seq;
+                        sent_slot = Some((slot, seq));
                     }
-                } else if acquire(&ring[slot].1, 0, 0) {
-                    // Helper finished draining `slot` just after our free-slot scan.
-                    unsafe {
-                        g.ctx.CopyResource(&ring[slot].0, tex);
-                        let _ = ring[slot].1.ReleaseSync(1);
-                    }
-                    sent_slot = Some(slot);
                 }
+            } else if let Some((slot, km)) = (0..RING).map(|k| (next + k) % RING).find_map(|s| {
+                let km = ring[s].1.as_ref()?;
+                (acquire(km, 0, 0) == S_OK).then_some((s, km))
+            })
+            {
+                unsafe { g.ctx.CopyResource(&ring[slot].0, tex) };
+                release(km, 1);
+                sent_slot = Some((slot, 0));
             }
             Ok(())
         })? {
@@ -655,10 +738,10 @@ fn serve_target(
                 return Ok(None);
             }
         };
-        let Some(slot) = sent_slot else { continue };
-        last_slot = Some(slot);
+        if let Some(e) = fence_error { return Err(e) }
+        let Some((slot, seq)) = sent_slot else { continue };
         next = (slot + 1) % RING;
-        if (Msg { kind: FRAME, slot: slot as u32, a: at as u64, b: 0 }).write(out).is_err() {
+        if (Msg { kind: FRAME, slot: slot as u32, a: at as u64, b: seq }).write(out).is_err() {
             return Ok(None);
         }
     }
@@ -669,15 +752,53 @@ pub struct Agent {
     /// Its job is killed when dropped; closing its stdin ends it too.
     exec: term_proc::Exec,
     rx: mpsc::Receiver<Msg>,
-    ring: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
+    ring: Vec<(ID3D11Texture2D, Option<IDXGIKeyedMutex>)>,
+    fences: Option<FenceRing>,
+    drain_ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     /// The slot consumed last (see `again_with`).
     last: std::cell::Cell<Option<usize>>,
     /// Reusable scratch buffer for draining `self.rx` without per-frame allocations.
     msg_buf: std::cell::RefCell<Vec<Msg>>,
+    pending: std::cell::RefCell<Vec<Msg>>,
     paused: bool,
     pub width: u32,
     pub height: u32,
     pub fp16: bool,
+}
+
+struct FenceRing {
+    prod: ID3D11Fence,
+    cons: ID3D11Fence,
+    ctx4: ID3D11DeviceContext4,
+    pinned: std::cell::Cell<Option<u64>>,
+}
+
+impl FenceRing {
+    fn open(gpu: &Gpu, prod: HANDLE, cons: HANDLE) -> Result<Self> {
+        let dev5: ID3D11Device5 = gpu.device.cast().context("shared fence device")?;
+        let open = |handle| -> Result<ID3D11Fence> {
+            let mut fence = None;
+            unsafe { dev5.OpenSharedFence(handle, &mut fence) }.context("OpenSharedFence")?;
+            fence.context("OpenSharedFence returned no fence")
+        };
+        Ok(Self {
+            prod: open(prod)?, cons: open(cons)?,
+            ctx4: gpu.ctx.cast().context("shared fence context")?, pinned: Default::default(),
+        })
+    }
+
+    fn pin(&self, seq: u64) -> Result<()> {
+        wait(&self.ctx4, &self.prod, seq, "consumer")?;
+        // Both timelines are ordered: release the old pin and all skipped frames, never this slot.
+        if seq > 1 { signal(&self.ctx4, &self.cons, seq - 1, "consumer")?; }
+        self.pinned.set(Some(seq));
+        Ok(())
+    }
+
+    fn release_pin(&self) -> Result<()> {
+        if let Some(seq) = self.pinned.take() { signal(&self.ctx4, &self.cons, seq, "consumer")?; }
+        Ok(())
+    }
 }
 
 fn recv_ring_msg(rx: &mpsc::Receiver<Msg>, deadline: Instant, stop: &AtomicBool) -> Result<Msg> {
@@ -747,10 +868,14 @@ impl Agent {
             .write_all(format!("open {target}\n").as_bytes())
             .and_then(|()| (&self.exec.stdin).flush())
             .context("the capture agent is gone")?;
+        self.drain_ring()?;
         self.ring.clear();
+        self.fences = None;
         self.last.set(None);
+        self.pending.get_mut().clear();
         self.paused = false;
         self.receive_ring(gpu, true, deadline, stop)?;
+        self.drain_ctx = gpu.ctx.clone();
         log!(
             "capture agent moved to {target} in {} ms{}",
             t0.elapsed().as_millis(),
@@ -784,8 +909,11 @@ impl Agent {
             exec,
             rx,
             ring: Vec::new(),
+            fences: None,
+            drain_ctx: gpu.ctx.clone(),
             last: std::cell::Cell::new(None),
             msg_buf: std::cell::RefCell::new(Vec::new()),
+            pending: std::cell::RefCell::new(Vec::new()),
             paused: false,
             width: 0,
             height: 0,
@@ -797,15 +925,30 @@ impl Agent {
         Ok(a)
     }
 
+    fn duplicate_shared_handle(&self, raw: u64) -> Result<SharedHandle> {
+        unsafe {
+            let mut mine = HANDLE::default();
+            let theirs = HANDLE(raw as usize as *mut _);
+            DuplicateHandle(self.exec.proc.handle(), theirs, GetCurrentProcess(), &mut mine, 0, false, DUPLICATE_SAME_ACCESS)
+                .context("DuplicateHandle")?;
+            Ok(SharedHandle(mine))
+        }
+    }
+
     /// Opens the agent's new ring textures. `skip_old`: frames and the end of
     /// the last target may come first.
     fn receive_ring(&mut self, gpu: &Gpu, skip_old: bool, deadline: Instant, stop: &AtomicBool) -> Result<()> {
         let dev1: ID3D11Device1 = gpu.device.cast()?;
         let mut ring = Vec::new();
+        let mut shared_fences = None;
         let (mut width, mut height) = (0, 0);
         while ring.len() < RING {
             let m = recv_ring_msg(&self.rx, deadline, stop)?;
             if m.kind == FAILED { return Err(m.failure()); }
+            if m.kind == FENCES {
+                shared_fences = Some(FenceRing::open(gpu, self.duplicate_shared_handle(m.a)?.0, self.duplicate_shared_handle(m.b)?.0)?);
+                continue;
+            }
             if m.kind != TEXTURE {
                 if skip_old && ring.is_empty() {
                     continue;
@@ -815,17 +958,10 @@ impl Agent {
             if m.slot as usize != ring.len() {
                 bail!("the capture agent sent texture {} out of order", m.slot);
             }
-            let tex: ID3D11Texture2D = unsafe {
-                let mut mine = HANDLE::default();
-                let theirs = HANDLE(m.a as usize as *mut _);
-                DuplicateHandle(self.exec.proc.handle(), theirs, GetCurrentProcess(), &mut mine, 0, false, DUPLICATE_SAME_ACCESS)
-                    .context("DuplicateHandle")?;
-                let t = dev1.OpenSharedResource1(mine);
-                let _ = CloseHandle(mine);
-                t.context("OpenSharedResource1")?
-            };
+            let tex: ID3D11Texture2D = unsafe { dev1.OpenSharedResource1(self.duplicate_shared_handle(m.a)?.0) }
+                .context("OpenSharedResource1")?;
             (width, height) = (m.b as u32, (m.b >> 32) as u32);
-            let km = tex.cast()?;
+            let km = if shared_fences.is_none() { Some(tex.cast()?) } else { None };
             ring.push((tex, km));
         }
         let mut fp16 = false;
@@ -835,6 +971,7 @@ impl Agent {
             fp16 = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         }
         self.ring = ring;
+        self.fences = shared_fences;
         (self.width, self.height, self.fp16) = (width, height, fp16);
         Ok(())
     }
@@ -846,69 +983,105 @@ impl Agent {
     }
 
     /// Waits up to `timeout_ms` for frames and invokes `on_slot` with the newest
-    /// ring slot while holding its keyed mutex (key 1). Fails once the agent is gone.
-    pub fn grab_with(&self, timeout_ms: u32, mut on_slot: impl FnMut(usize)) -> Result<Grab> {
-        let first = match self.rx.recv_timeout(Duration::from_millis(timeout_ms as u64)) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => return Ok(Grab::Timeout),
-            Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
+    /// ring slot. Shared fences use GPU-side waits/signals; old systems retain
+    /// the keyed-mutex path. Fails once the agent is gone.
+    pub fn grab_with(&self, gpu: &Gpu, timeout_ms: u32, mut on_slot: impl FnMut(usize)) -> Result<Grab> {
+        let first = if !self.pending.borrow().is_empty() {
+            self.pending.borrow_mut().remove(0)
+        } else {
+            match self.rx.recv_timeout(Duration::from_millis(timeout_ms as u64)) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => return Ok(Grab::Timeout),
+                Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
+            }
         };
         let mut msgs = self.msg_buf.borrow_mut();
         msgs.clear();
         msgs.push(first);
+        msgs.extend(self.pending.borrow_mut().drain(..));
         msgs.extend(self.rx.try_iter());
         if let Some(m) = msgs.iter().find(|m| m.kind == FAILED) { return Err(m.failure()); }
         if msgs.iter().any(|m| m.kind == RESIZED) {
             return Ok(Grab::Lost);
         }
-        let last_frame_idx = msgs.iter().rposition(|m| m.kind == FRAME);
+        let newest = msgs.iter().rposition(|m| m.kind == FRAME);
         let mut got = Grab::Timeout;
-        // Every slot goes back to the agent; only the newest is consumed.
-        for (idx, m) in msgs.iter().enumerate() {
-            if m.kind != FRAME {
-                continue;
+        if let Some(f) = &self.fences {
+            if let Some(idx) = newest {
+                let m = msgs[idx];
+                let slot = m.slot as usize;
+                if slot < self.ring.len() && m.b != 0 {
+                    f.pin(m.b)?;
+                    on_slot(slot);
+                    self.last.set(Some(slot));
+                    got = Grab::New { present_qpc: m.a as i64 };
+                }
             }
-            let slot = m.slot as usize;
-            let Some((_, km)) = self.ring.get(slot) else { continue };
-            if !acquire(km, 1, 100) {
-                continue;
-            }
-            if Some(idx) == last_frame_idx {
-                on_slot(slot);
-                got = Grab::New { present_qpc: m.a as i64 };
-                self.last.set(Some(slot));
-            }
-            unsafe {
-                let _ = km.ReleaseSync(0);
+        } else {
+            for (idx, m) in msgs.iter().enumerate().filter(|(_, m)| m.kind == FRAME) {
+                let slot = m.slot as usize;
+                let Some((_, Some(km))) = self.ring.get(slot) else { continue };
+                let hr = acquire(km, 1, 100);
+                if hr.0 as u32 == WAIT_TIMEOUT.0 {
+                    // The producer cannot reuse this slot until we return key 0.
+                    self.pending.borrow_mut().extend_from_slice(&msgs[idx..]);
+                    break;
+                }
+                if hr != S_OK { bail!("WGC consumer AcquireSync: {hr:?}"); }
+                if Some(idx) == newest {
+                    on_slot(slot);
+                    got = Grab::New { present_qpc: m.a as i64 };
+                    self.last.set(Some(slot));
+                }
+                release(km, 0);
             }
         }
+        unsafe { gpu.ctx.Flush() };
         Ok(got)
     }
 
     /// Invokes `on_slot` again with the slot `grab_with` consumed last, if
-    /// the agent has not taken it back since (then a newer frame is on its
-    /// way). The agent only writes to a slot it holds with key 0, so holding
-    /// it with key 0 here keeps the image as it is.
-    pub fn again_with(&self, on_slot: impl FnOnce(usize)) -> bool {
+    /// no newer frame is pending. The fence pin spans every repeat read;
+    /// keyed-mutex mode must reacquire the slot each time.
+    pub fn again_with(&self, gpu: &Gpu, on_slot: impl FnOnce(usize)) -> bool {
         let Some(slot) = self.last.get() else { return false };
-        let Some((_, km)) = self.ring.get(slot) else { return false };
-        if !acquire(km, 0, 0) {
+        if self.fences.is_some() {
+            let mut pending = self.pending.borrow_mut();
+            pending.extend(self.rx.try_iter());
+            if pending.iter().any(|m| matches!(m.kind, FRAME | RESIZED | FAILED)) {
+                return false;
+            }
+            on_slot(slot);
+            unsafe { gpu.ctx.Flush() };
+            return true;
+        }
+        let Some((_, Some(km))) = self.ring.get(slot) else { return false };
+        if acquire(km, 0, 0) != S_OK {
             return false;
         }
         on_slot(slot);
-        unsafe {
-            let _ = km.ReleaseSync(0);
-        }
+        unsafe { gpu.ctx.Flush() };
+        release(km, 0);
         true
     }
 
     /// Waits up to `timeout_ms` for frames and copies the newest into
     /// `image`. Fails once the agent is gone.
     pub fn grab(&self, gpu: &Gpu, image: &ID3D11Texture2D, timeout_ms: u32) -> Result<Grab> {
-        self.grab_with(timeout_ms, |slot| unsafe {
+        self.grab_with(gpu, timeout_ms, |slot| unsafe {
             gpu.ctx.CopyResource(image, &self.ring[slot].0);
         })
     }
+
+    fn drain_ring(&self) -> Result<()> {
+        let release = self.fences.as_ref().map_or(Ok(()), FenceRing::release_pin);
+        unsafe { self.drain_ctx.Flush() };
+        release
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) { let _ = self.drain_ring(); }
 }
 
 #[cfg(test)]
@@ -943,6 +1116,61 @@ mod tests {
             assert_eq!(e.is::<Unavailable>(), expected);
             assert_eq!(e.downcast_ref::<windows::core::Error>().unwrap().code(), hr);
         }
+    }
+
+    #[test]
+    fn shared_fence_message_roundtrips_both_handles() {
+        let msg = Msg { kind: super::FENCES, slot: 0, a: 0x1234, b: 0x5678 };
+        let mut bytes = Vec::new();
+        msg.write(&mut bytes).unwrap();
+        let decoded = Msg::read(&mut bytes.as_slice()).unwrap();
+        assert_eq!((decoded.kind, decoded.a, decoded.b), (super::FENCES, msg.a, msg.b));
+    }
+
+    #[test]
+    fn warp_ring_textures_open_with_the_negotiated_sync() -> anyhow::Result<()> {
+        use super::*;
+        let producer = Gpu::warp()?;
+        let consumer: ID3D11Device1 = Gpu::warp()?.device.cast()?;
+        for fenced in [false, true] {
+            let tex = crate::capture::bgra_texture(&producer, 16, 16, ring_texture_flags(fenced))?;
+            let resource: IDXGIResource1 = tex.cast()?;
+            let handle = SharedHandle(unsafe { resource.CreateSharedHandle(
+                None, DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0, PCWSTR::null(),
+            )? });
+            let peer: ID3D11Texture2D = unsafe { consumer.OpenSharedResource1(handle.0)? };
+            assert_eq!(tex.cast::<IDXGIKeyedMutex>().is_ok(), !fenced);
+            assert_eq!(peer.cast::<IDXGIKeyedMutex>().is_ok(), !fenced);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires D3D11.4 shared fences on WARP"]
+    fn warp_fence_pins_newest_through_skips_until_drain() -> anyhow::Result<()> {
+        use super::*;
+        let producer = Gpu::warp()?;
+        let consumer = Gpu::warp()?;
+        let p = ProducerFences::new(&producer)?.context("WARP shared fences unavailable")?;
+        assert!(FenceRing::open(&consumer, p.prod_handle.0, HANDLE::default()).is_err());
+        let f = FenceRing::open(&consumer, p.prod_handle.0, p.cons_handle.0)?;
+        let event = Event(unsafe { CreateEventW(None, false, false, PCWSTR::null())? });
+        let completed_after = |value| -> anyhow::Result<u64> {
+            unsafe {
+                consumer.ctx.Flush();
+                p.cons.SetEventOnCompletion(value, event.0)?;
+                assert_eq!(WaitForSingleObject(event.0, 3000), WAIT_OBJECT_0);
+                Ok(p.cons.GetCompletedValue())
+            }
+        };
+        signal(&p.ctx4, &p.prod, 3, "producer")?;
+        unsafe { producer.ctx.Flush() };
+        f.pin(1)?;
+        f.pin(3)?; // The middle frame was skipped. Slots 1 and 2, but not 3, can be reused.
+        assert_eq!(completed_after(2)?, 2);
+        f.release_pin()?;
+        assert_eq!(completed_after(3)?, 3);
+        Ok(())
     }
 
     #[test]

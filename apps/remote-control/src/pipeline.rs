@@ -1280,7 +1280,11 @@ fn open_encoder_with_fallback(
         }
     }
     for adapter in Gpu::fallback_hardware_adapters(gpu.target_luid) {
-        if unsafe { adapter.GetDesc1() }.is_ok_and(|d| quirks.failed_encoders.contains(&d.AdapterLuid)) { continue; }
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if quirks.failed_encoders.contains(&desc.AdapterLuid) { continue; }
+        let has_encoder = crate::encode::encoder_name(desc.AdapterLuid, Codec::Hevc).is_some()
+            || crate::encode::encoder_name(desc.AdapterLuid, Codec::H264).is_some();
+        if !has_encoder { continue; }
         let alt_gpu = match Gpu::new(adapter) {
             Ok(g) => g,
             Err(e) => {
@@ -1807,8 +1811,8 @@ fn stream(
     // A capture that goes on from the last picture brings no new image while
     // the screen is still: start from the last one.
     let again = match &conv {
-        Convert::Nv12Agent(shader, views) => cap.again(|slot| shader.run(gpu, &views[slot][pic_slots.write_slot()])),
-        Convert::AyuvAgent(shader, views) => cap.again(|slot| shader.run_views(gpu, &views[slot][pic_slots.write_slot()])),
+        Convert::Nv12Agent(shader, views) => cap.again(gpu, |slot| shader.run(gpu, &views[slot][pic_slots.write_slot()])),
+        Convert::AyuvAgent(shader, views) => cap.again(gpu, |slot| shader.run_views(gpu, &views[slot][pic_slots.write_slot()])),
         _ => cap.has_image(),
     };
     if again {
@@ -2004,7 +2008,7 @@ fn stream(
             // display refresh rate (e.g. 144 Hz -> 60 fps), defer conversion
             // until the encode slot arrives via `cap.again` below.
             Convert::Nv12Agent(s, views) => cap
-                .grab_agent_with(wait_ms, |slot| {
+                .grab_agent_with(gpu, wait_ms, |slot| {
                     if !draining && due.is_none_or(|d| Instant::now() >= d) {
                         s.run(gpu, &views[slot][pic_slots.write_slot()]);
                         converted_in_grab = true;
@@ -2012,7 +2016,7 @@ fn stream(
                 })
                 .expect("agent conversions are only constructed for Agent capture"),
             Convert::AyuvAgent(a, views) => cap
-                .grab_agent_with(wait_ms, |slot| {
+                .grab_agent_with(gpu, wait_ms, |slot| {
                     if !draining && due.is_none_or(|d| Instant::now() >= d) {
                         a.run_views(gpu, &views[slot][pic_slots.write_slot()]);
                         converted_in_grab = true;
@@ -2027,7 +2031,6 @@ fn stream(
                 have_image = true;
                 if converted_in_grab {
                     pic_slots.mark_written();
-                    unsafe { gpu.ctx.Flush() };
                     pic_dirty = false;
                 } else {
                     pic_dirty = true;
@@ -2157,7 +2160,7 @@ fn stream(
                 // frame is on its way: skip this encode without advancing `due`
                 // or consuming `want_key`.
                 Convert::Nv12Agent(s, views) if pic_dirty => {
-                    if cap.again(|slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
+                    if cap.again(gpu, |slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
                         pic_slots.mark_written();
                         just_converted = true;
                         pic_dirty = false;
@@ -2172,7 +2175,7 @@ fn stream(
                     }
                 }
                 Convert::AyuvAgent(a, views) if pic_dirty => {
-                    if cap.again(|slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
+                    if cap.again(gpu, |slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
                         pic_slots.mark_written();
                         just_converted = true;
                         pic_dirty = false;
