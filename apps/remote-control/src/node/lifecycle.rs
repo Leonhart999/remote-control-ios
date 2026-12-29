@@ -439,8 +439,6 @@ impl Node {
             p.wake.notify_one();
         }
         self.goodbye(net::CLOSE_STOPPED).await;
-        self.sh.st.lock().unwrap().hosting = None;
-        self.sh.lock.lock().unwrap().take();
         log!("node stopped");
     }
 
@@ -552,6 +550,8 @@ impl Node {
             // removes them if the service really stops.
             self.shutdown_displays(os_shutdown, self.sh.opts.service && !os_shutdown);
         }
+        self.sh.st.lock().unwrap().hosting = None;
+        self.sh.lock.lock().unwrap().take();
     }
 
     #[cfg(windows)]

@@ -749,11 +749,12 @@ fn serve_target(
 
 /// The helper's end: the agent process and the textures it fills.
 pub struct Agent {
+    /// Declared before `exec` so shared textures/KeyedMutex and fences drop before terminating the agent.
+    ring: Vec<(ID3D11Texture2D, Option<IDXGIKeyedMutex>)>,
+    fences: Option<FenceRing>,
     /// Its job is killed when dropped; closing its stdin ends it too.
     exec: term_proc::Exec,
     rx: mpsc::Receiver<Msg>,
-    ring: Vec<(ID3D11Texture2D, Option<IDXGIKeyedMutex>)>,
-    fences: Option<FenceRing>,
     drain_ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     /// The slot consumed last (see `again_with`).
     last: std::cell::Cell<Option<usize>>,
