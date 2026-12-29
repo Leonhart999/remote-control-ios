@@ -863,6 +863,7 @@ pub fn spawn_apply_for_attempt(
     {
         use std::os::unix::process::CommandExt as _;
         use std::process::Stdio;
+        cmd.env_remove("XPC_SERVICE_NAME");
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         unsafe {
             cmd.pre_exec(|| {
@@ -1093,6 +1094,51 @@ fn canonical_state_dir(explicit: Option<&Path>, target: &Path, service: bool) ->
 pub fn read_update_result(dir: &Path) -> Option<UpdateResult> {
     let text = std::fs::read_to_string(dir.join("update-result.json")).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+pub fn take_local_update_error() -> Option<String> {
+    let exe = crate::install::live_exe().ok()?;
+    let dir = canonical_state_dir(None, &exe, service_uses_current_exe());
+    take_local_update_error_in(&dir)
+}
+
+fn take_local_update_error_in(dir: &Path) -> Option<String> {
+    let _lock = acquire_update_lock_with_retry(dir, Duration::from_millis(500)).ok()?;
+    let res = read_update_result(dir)?;
+    if res.attempt_id.is_some() {
+        return None;
+    }
+    std::fs::remove_file(dir.join("update-result.json")).ok()?;
+    if res.status == "ok" {
+        return None;
+    }
+    Some(format_local_update_error(&res, crate::i18n::is_en()))
+}
+
+fn format_local_update_error(res: &UpdateResult, en: bool) -> String {
+    let ver = res.target_version.trim();
+    let err = res.error.trim();
+    let mut message = String::new();
+    if !ver.is_empty() {
+        message.push('v');
+        message.push_str(ver);
+    }
+    if res.status == "rolled_back" {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(if en { "rolled back to current version" } else { "已回滚到当前版本" });
+    }
+    if !err.is_empty() {
+        if !message.is_empty() {
+            message.push_str(if en { ": " } else { "：" });
+        }
+        message.push_str(err);
+    }
+    if message.is_empty() {
+        message.push_str(if en { "unknown error" } else { "未知错误" });
+    }
+    message
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -1433,7 +1479,7 @@ fn finish_attempt(target: &Path, state_dir: &Path, state: &UpdateState, status: 
 }
 
 #[cfg(not(target_os = "macos"))]
-fn restore_attempt(target: &Path, state: &UpdateState, open_lobby: bool) -> Result<()> {
+fn restore_attempt(target: &Path, state: &UpdateState) -> Result<()> {
     if state.service {
         crate::install::stop_service_and_wait_exit()?;
     }
@@ -1441,8 +1487,6 @@ fn restore_attempt(target: &Path, state: &UpdateState, open_lobby: bool) -> Resu
     if state.service {
         let pid = crate::install::start_service_fresh()?;
         verify_service_healthy(target, pid, Some(&state.old_version))?;
-    } else if open_lobby {
-        spawn_lobby_checked(target)?;
     }
     Ok(())
 }
@@ -1655,16 +1699,10 @@ fn wait_for_macos_lobby_lock(timeout: Duration) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_macos_app(app_bundle: &Path, open_lobby: bool) -> Result<()> {
-    let exe = app_bundle.join("Contents/MacOS/remote-control");
-    let kickstarted = match crate::install::kickstart_if_managed(&exe) {
-        Ok(v) => v,
-        Err(e) => {
-            crate::log!("update: launchctl kickstart failed, falling back to open: {e:#}");
-            false
-        }
-    };
-    if !kickstarted {
+fn launch_macos_app(app_bundle: &Path, managed_plist: Option<&Path>, open_lobby: bool) -> Result<()> {
+    if let Some(plist) = managed_plist {
+        crate::install::bootstrap_managed(plist)?;
+    } else {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg("-n").arg(app_bundle);
         if !open_lobby {
@@ -1678,7 +1716,7 @@ fn launch_macos_app(app_bundle: &Path, open_lobby: bool) -> Result<()> {
     if !wait_for_macos_lobby_lock(Duration::from_secs(8)) {
         bail!("updated app did not acquire lobby.lock within 8s");
     }
-    if kickstarted && open_lobby {
+    if managed_plist.is_some() && open_lobby {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !crate::lobby::open_running_window() {
             std::thread::sleep(Duration::from_millis(100));
@@ -1723,12 +1761,16 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         Ok(b) => b,
         Err(e) => {
             record_fail(&e);
+            drop(_lock);
             if launch_after && let Some(bundle) = mac_app_bundle(&args.target) {
-                let _ = launch_macos_app(&bundle, args.open_lobby);
+                let _ = launch_macos_app(&bundle, None, args.open_lobby);
             }
             return Err(e);
         }
     };
+
+    let old_exe = app_bundle.join("Contents/MacOS/remote-control");
+    let mut managed_plist: Option<PathBuf> = None;
 
     let prepared = (|| -> Result<(TempDirGuard, PathBuf, PathBuf)> {
         let staged = args.staged.as_deref().context("staged update package path missing")?;
@@ -1767,6 +1809,9 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         }
         verify_macos_bundle_signature(&app_bundle, &new_app)?;
         verify_binary_runnable(&new_exe, args.expected_version.as_deref())?;
+        if launch_after {
+            managed_plist = crate::install::bootout_if_managed(&old_exe)?;
+        }
         atomic_swap_paths(&new_app, &app_bundle)
             .with_context(|| format!("atomic swap {} <-> {}", new_app.display(), app_bundle.display()))?;
         Ok((staging_guard, new_app, staged.to_path_buf()))
@@ -1776,16 +1821,27 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
         Ok(v) => v,
         Err(e) => {
             record_fail(&e);
+            drop(_lock);
             if launch_after {
-                let _ = launch_macos_app(&app_bundle, args.open_lobby);
+                if managed_plist.is_none() {
+                    managed_plist = crate::install::bootout_if_managed(&old_exe).ok().flatten();
+                }
+                if launch_macos_app(&app_bundle, managed_plist.as_deref(), args.open_lobby).is_err()
+                    && managed_plist.is_some()
+                {
+                    let _ = launch_macos_app(&app_bundle, None, args.open_lobby);
+                }
             }
             return Err(e);
         }
     };
 
     if launch_after
-        && let Err(e) = launch_macos_app(&app_bundle, args.open_lobby)
+        && let Err(e) = launch_macos_app(&app_bundle, managed_plist.as_deref(), args.open_lobby)
     {
+        if managed_plist.is_some() {
+            let _ = crate::install::bootout_if_managed(&old_exe);
+        }
         if let Err(rb) = atomic_swap_paths(&swapped_old_app, &app_bundle) {
             std::mem::forget(staging_guard);
             let msg = format!("{e:#}; rollback swap failed: {rb:#}");
@@ -1793,11 +1849,23 @@ fn apply_macos_update(args: ApplyUpdateArgs, state_dir: PathBuf, launch_after: b
             bail!("{msg}");
         }
         let _ = write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "rolled_back", &format!("{e:#}"));
-        let _ = launch_macos_app(&app_bundle, args.open_lobby);
+        drop(_lock);
+        let rb_res = launch_macos_app(&app_bundle, managed_plist.as_deref(), args.open_lobby).or_else(|rb_err| {
+            if managed_plist.is_some() {
+                launch_macos_app(&app_bundle, None, args.open_lobby).map_err(|_| rb_err)
+            } else {
+                Err(rb_err)
+            }
+        });
+        if let Err(rb_launch) = rb_res {
+            let msg = format!("{e:#}; rollback launch failed: {rb_launch:#}");
+            let _ = write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "failed", &msg);
+        }
         return Err(e);
     }
 
     write_update_result(&state_dir, expected_ver, args.attempt_id.as_deref(), "ok", "")?;
+    drop(_lock);
     drop(staging_guard);
     if is_disposable_staged_package(&staged) {
         let _ = std::fs::remove_file(&staged);
@@ -1941,7 +2009,7 @@ fn apply_update_inner(
             bail!("unfinished update belongs to a different mode");
         }
         if !confirm_interrupted_start(&target, &state, &state_dir)? {
-            restore_attempt(&target, &state, false).context("recover interrupted update; backup preserved")?;
+            restore_attempt(&target, &state).context("recover interrupted update; backup preserved")?;
             finish_attempt(&target, &state_dir, &state, "rolled_back", "recovered interrupted update")?;
         }
     }
@@ -2025,12 +2093,18 @@ fn apply_update_inner(
     })();
 
     if let Err(e) = install {
-        if let Err(restore) = restore_attempt(&target, &state, args.open_lobby && !system) {
+        let relaunch_lobby = !state.service && args.open_lobby && !system;
+        if let Err(restore) = restore_attempt(&target, &state) {
             let msg = format!("{e:#}; rollback failed: {restore:#}");
             let _ = write_update_result(&state_dir, &state.expected_version, state.attempt_id.as_deref(), "failed", &msg);
             bail!("{msg}; backup and journal retained");
         }
         finish_attempt(&target, &state_dir, &state, "rolled_back", &format!("{e:#}"))?;
+        drop(_lock);
+        if relaunch_lobby && let Err(relaunch) = spawn_lobby_checked(&target) {
+            let msg = format!("{e:#}; rollback launch failed: {relaunch:#}");
+            let _ = write_update_result(&state_dir, &state.expected_version, state.attempt_id.as_deref(), "failed", &msg);
+        }
         return Err(e);
     }
 
@@ -2634,6 +2708,39 @@ mod tests {
         assert_eq!(parse_version_output("v1.2.13"), Some("1.2.13".into()));
         assert_eq!(parse_pipe_version("ok\n1.2.12\n"), Some("1.2.12".into()));
         assert_eq!(parse_pipe_version("err\tboom\n"), None);
+    }
+
+    #[test]
+    fn take_local_update_error_consumes_local_rollback_once() {
+        let dir = std::env::temp_dir().join(format!("rc-update-local-rollback-{}", std::process::id()));
+        write_update_result(&dir, "v1.2.13", None, "rolled_back", "launch failed").unwrap();
+        let res = read_update_result(&dir).unwrap();
+        assert_eq!(format_local_update_error(&res, false), "v1.2.13 已回滚到当前版本：launch failed");
+        assert_eq!(format_local_update_error(&res, true), "v1.2.13 rolled back to current version: launch failed");
+        assert_eq!(take_local_update_error_in(&dir), Some(format_local_update_error(&res, crate::i18n::is_en())));
+        assert!(!dir.join("update-result.json").exists());
+        assert_eq!(take_local_update_error_in(&dir), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn take_local_update_error_discards_local_success() {
+        let dir = std::env::temp_dir().join(format!("rc-update-local-ok-{}", std::process::id()));
+        write_update_result(&dir, "1.2.13", None, "ok", "").unwrap();
+        assert_eq!(take_local_update_error_in(&dir), None);
+        assert!(!dir.join("update-result.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn take_local_update_error_leaves_remote_receipt() {
+        let dir = std::env::temp_dir().join(format!("rc-update-remote-error-{}", std::process::id()));
+        write_update_result(&dir, "1.2.13", Some("retry-2"), "rolled_back", "launch failed").unwrap();
+        assert_eq!(take_local_update_error_in(&dir), None);
+        let got = read_update_result(&dir).expect("remote receipt retained");
+        assert_eq!(got.attempt_id.as_deref(), Some("retry-2"));
+        assert_eq!(got.status, "rolled_back");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

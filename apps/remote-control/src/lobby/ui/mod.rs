@@ -397,7 +397,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             setup(ctx);
             let repaint_ctx = ctx.clone();
             b.on_change(move || repaint_ctx.request_repaint());
-            App {
+            let mut app = App {
                 snapshot_ref: Default::default(),
                 snapshot_at: Instant::now(),
                 hwnd,
@@ -469,7 +469,13 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 admin_events: Arc::new(Mutex::new(Vec::new())),
                 remote_update: Default::default(),
                 deploy_opts: DeployExportOpts::default(),
+            };
+            if let Some(msg) = crate::update::take_local_update_error() {
+                app.self_update.fail(msg.clone());
+                let toast = if is_en() { format!("Update failed: {msg}") } else { format!("更新失败：{msg}") };
+                app.toast(Tone::Err, toast);
             }
+            app
         },
     )
     .map_err(|e| anyhow::anyhow!("lobby window: {e}"))

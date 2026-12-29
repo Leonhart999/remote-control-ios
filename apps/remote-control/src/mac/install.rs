@@ -193,7 +193,12 @@ fn missing_job(stderr: &str) -> bool {
         let l = line.trim();
         l.starts_with(&format!("Could not find service \"{AGENT_LABEL}\" in domain "))
             || l == "Boot-out failed: 3: No such process"
+            || l.starts_with("Boot-out failed: 113:")
     })
+}
+
+fn transient_bootstrap_error(msg: &str) -> bool {
+    msg.contains("Bootstrap failed: 5:") || msg.contains("Bootstrap failed: 37:")
 }
 
 fn launchctl(args: &[&std::ffi::OsStr], allow_missing: bool) -> Result<Option<Vec<u8>>> {
@@ -249,21 +254,48 @@ fn reconcile(exe: &Path, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Starts the LaunchAgent under launchd supervision when it is loaded for `exe`,
-/// keeping `KeepAlive` active across in-place updates.
-pub(crate) fn kickstart_if_managed(exe: &Path) -> Result<bool> {
-    use std::ffi::OsStr;
+pub(crate) fn bootout_if_managed(exe: &Path) -> Result<Option<PathBuf>> {
+    use std::{ffi::OsStr, thread::sleep, time::{Duration, Instant}};
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let target = format!("{domain}/{AGENT_LABEL}");
+    let plist = agent_plist();
     let Some(printed) = launchctl(&[OsStr::new("print"), target.as_ref()], true)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let job = parse_print(std::str::from_utf8(&printed).context("launchctl print is not UTF-8")?)?;
-    if !job.program.as_deref().is_some_and(|p| same_file(p, exe)) {
-        return Ok(false);
+    if !job.program.as_deref().is_some_and(|p| same_file(p, exe)) || !plist.is_file() {
+        return Ok(None);
     }
-    launchctl(&[OsStr::new("kickstart"), target.as_ref()], false)?;
-    Ok(true)
+    launchctl(&[OsStr::new("bootout"), target.as_ref()], true)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if launchctl(&[OsStr::new("print"), target.as_ref()], true)?.is_none() {
+            return Ok(Some(plist));
+        }
+        if Instant::now() >= deadline {
+            bail!("launchctl bootout did not unload {AGENT_LABEL} within 5s");
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+pub(crate) fn bootstrap_managed(plist: &Path) -> Result<()> {
+    use std::{ffi::OsStr, thread::sleep, time::Duration};
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let target = format!("{domain}/{AGENT_LABEL}");
+    for attempt in 0..=12 {
+        match launchctl(&[OsStr::new("bootstrap"), domain.as_ref(), plist.as_os_str()], false) {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt < 12 && transient_bootstrap_error(&format!("{e:#}")) => {
+                if launchctl(&[OsStr::new("print"), target.as_ref()], true)?.is_some() {
+                    return Err(e);
+                }
+                sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -308,8 +340,17 @@ mod install_tests {
     fn missing_job_does_not_mask_permission_or_domain_errors() {
         assert!(missing_job("Could not find service \"com.remote-control.lobby\" in domain for user gui: 501"));
         assert!(missing_job("Boot-out failed: 3: No such process"));
+        assert!(missing_job("Boot-out failed: 113: Could not find specified service"));
         assert!(!missing_job("Could not find domain for user gui: 501"));
         assert!(!missing_job("Boot-out failed: 5: Input/output error"));
+    }
+
+    #[test]
+    fn transient_bootstrap_errors_are_retryable_only_for_exit_5_and_37() {
+        assert!(transient_bootstrap_error("Bootstrap failed: 5: Input/output error"));
+        assert!(transient_bootstrap_error("Bootstrap failed: 37: Operation already in progress"));
+        assert!(!transient_bootstrap_error("Bootstrap failed: 1: Operation not permitted"));
+        assert!(!transient_bootstrap_error("bootstrap failed: 5: Input/output error"));
     }
 
     #[test]
