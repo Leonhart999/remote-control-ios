@@ -1406,9 +1406,9 @@ pub fn tracked_child(display: &str) -> Option<u32> {
 
 fn x11_window_id(window: &Window) -> Option<u32> {
     match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Xlib(h) => h.window.try_into().ok()?,
-        RawWindowHandle::Xcb(h) => h.window.get(),
-        _ => return None,
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
     }
 }
 
