@@ -15,7 +15,7 @@
     <img src="docs/images/badge-harmonyos.svg" alt="HarmonyOS NEXT 5.0+" />
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Tabbed Sessions &amp; 1-Screen-1-Window<br />Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Plugin/Bundled EasyTier &amp; Self-Hosted Relay</p>
+  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Tabbed Sessions &amp; Pop-Out Windows<br />Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Plugin/Bundled EasyTier &amp; Self-Hosted Relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
@@ -37,14 +37,14 @@
 
 ## Key Highlights
 
-- **High-FPS Cross-Platform Desktop**: Windows, macOS, and Linux cross-control with H.264 / HEVC / HEVC 4:4:4 at up to 4K 144 fps (including a 15 fps preset; Windows adds Intel oneVPL/QSV and built-in OpenH264 software fallback with auto FPS capped at 30 on software encode) and Opus / PCM24 system audio (even when muted on Windows and macOS; macOS 14.2+ uses Process Tap with ScreenCaptureKit fallback on 13+).
-- **Tabbed Sessions & Multi-Monitor**: Windows, macOS, and Linux viewers support multi-tab session isolation, display detach / dock-back, **1-screen-1-window** mode, and window pulling; up to 4 virtual displays (Windows SudoVDA 60–240Hz, macOS native `CGVirtualDisplay`), per-device clipboard sync toggle, up to 16 custom local hotkey passthrough bindings, boss key, and glass themes.
-- **Privacy Screen & Remote Unlock**: One click hides the remote screen and locks local input, with auto-enable on connect and auto-lock on disconnect (Windows overlay / physical screen-off, macOS `privacy-cover`, Linux `/sys/class/backlight` dimming).
-- **Mobile & Tablet PC Hub**: Android, iOS, and HarmonyOS NEXT control all desktop hosts with Trackpad (drag lock removed, long-press right-click restored), Direct-Touch, pinch zoom, zoomed edge overscroll for soft keyboard avoidance, external KBM / game mouse, PiP, Apple Pencil, virtual gamepads, and Virtual KBM; Android adds a side cutout avoidance toggle ([Android](docs/guides/android.en.md) · [iOS](docs/guides/ios.en.md)).
-- **Two-Way File & Text Transfer**: Direct `rc/files/2` transfers across all 6 platforms (public relays never carry file data) with resume, offline queues, accept prompts, and instant lock / revocation protection; per-device clipboard sync toggle across platforms.
+- **High-FPS Cross-Platform Desktop**: Windows, macOS, and Linux cross-control with H.264 / HEVC / HEVC 4:4:4 from 15 to 144 fps at up to 4K (Windows adds Intel oneVPL/QSV and built-in OpenH264 software fallback with auto FPS capped at 30 on software encode) and Opus / PCM24 system audio (even when muted on Windows and macOS; macOS 14.2+ uses Process Tap with ScreenCaptureKit fallback on 13+).
+- **Tabbed Sessions & Multi-Monitor**: Windows, macOS, and Linux viewers support multi-tab session isolation, display detach / dock-back into independent pop-out windows, and window pulling; up to 4 virtual displays (Windows SudoVDA 60–240Hz, macOS native virtual displays), per-device clipboard sync toggle, up to 16 custom local hotkey passthrough bindings, boss key, and glass themes.
+- **Privacy Screen & Remote Unlock**: One click hides the remote screen and locks local input, with auto-enable on connect and auto-lock on disconnect (Windows overlay / physical screen-off, macOS privacy cover, Linux `/sys/class/backlight` dimming).
+- **Mobile & Tablet PC Hub**: Android, iOS, and HarmonyOS NEXT control all desktop hosts with Trackpad (with long-press right-click), Direct-Touch, pinch zoom, zoomed edge overscroll for soft keyboard avoidance, external KBM / game mouse, PiP, Apple Pencil, virtual gamepads, and Virtual KBM; Android supports side cutout avoidance ([Android](docs/guides/android.en.md) · [iOS](docs/guides/ios.en.md)).
+- **Two-Way File & Text Transfer**: Direct transfers across all 6 platforms (public relays never carry file data) with resume, offline queues, accept prompts, and instant lock / revocation protection; per-device clipboard sync toggle across platforms.
 - **Xbox Gamepad**: Windows hosts support ViGEm Xbox 360 gamepads with rumble (up to 4 slots); Windows / macOS / Android / iOS forward physical controllers, and Android / HarmonyOS NEXT add on-screen virtual gamepads.
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex **see the screen and drive GUI apps** (Windows UIA3, macOS AX, Linux AT-SPI2 + Wayland/X11) or **run remote shell commands and file transfers** (including Linux headless).
-- **Weak-Network Ready & EasyTier**: End-to-end encrypted over QUIC + BBRv3 with dynamic FEC; EasyTier is an on-demand plugin on desktop & Android and pre-bundled on iOS & HarmonyOS NEXT, supporting self-hosted EasyTier relays (`relay_peer`), `secure_mode`, `#pubkey=` pinning, and IPv6 toggle—plus self-hosted `rc-relay` with isolated multi-relay sync and Network Diagnostics.
+- **Weak-Network Ready & EasyTier**: End-to-end encrypted over QUIC + BBRv3 with dynamic FEC; EasyTier is an on-demand plugin on desktop & Android and pre-bundled on iOS & HarmonyOS NEXT, supporting self-hosted EasyTier relays, secure mode, `#pubkey=` pinning, and IPv6 toggle—plus self-hosted `rc-relay` with isolated multi-relay sync and Network Diagnostics.
 
 ---
 
@@ -56,7 +56,7 @@
 | **Account & Pricing** | No account · Open-source & free | No account · Open-source (Pro paid) | No account · Open-source & free | Login required · Closed-source (VIP for high quality) |
 | **Connection** | Direct first · Plugin/bundled EasyTier · Self-hostable relay | Direct first · Public or self-hosted relays | LAN / own VPN (no relay) | Built-in commercial relays |
 | **Video & Audio** | 4K 144 fps · 4:4:4 · Opus / PCM24 audio (no HDR / mic) | 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR |
-| **Displays & Privacy** | Tabbed / 1-screen-1-window on all 3 desktops; Win / macOS virtual displays; privacy on all 3 (backlight on Linux) | Virtual display + Privacy Mode + multi-monitor | Apollo auto virtual displays (with HDR) | Free privacy screen; VIP virtual & secondary displays |
+| **Displays & Privacy** | Tabbed / pop-out windows on all 3 desktops; Win / macOS virtual displays; privacy on all 3 (backlight on Linux) | Virtual display + Privacy Mode + multi-monitor | Apollo auto virtual displays (with HDR) | Free privacy screen; VIP virtual & secondary displays |
 | **Mobile UX** | PC Hub + Trackpad/Touch; Android/HarmonyOS virtual pad & KBM; iOS PiP, Pencil & physical pad | Full-screen + trackpad/touch | Full-screen; Artemis adds trackpad/touch | Full-screen + game overlay (VIP cloud keymaps) |
 | **Gamepad** | Xbox 360 + rumble (Win host; Win/macOS/Android/iOS physical passthrough + Android/HarmonyOS virtual pad) | No | Multi-gamepad (incl. PS gyro) + virtual pad | Free physical & virtual gamepad |
 | **AI / CLI** | Native CLI (shell, files, GUI control on all 3 desktops) for Claude Code / Codex | No official CLI (third-party MCPs) | No | Built-in `uuyc-cli` (devices & shell) |
@@ -78,19 +78,19 @@
 | **Role** | Host + Controller | Host + Controller | Host + Controller | Host / CLI only | Controller only | Controller only | Controller only |
 | **Min OS** | Win10+ | macOS 13+ (`shot` 14+) | Ubuntu 24.04 (X11+Wayland); legacy glibc 2.28 (X11 only) | glibc 2.28 | Android 10+ (API 29, arm64) | iOS 16+ (arm64) | HarmonyOS 5.0+ (API 12, target 23, arm64) |
 | **Encode (host)** | H.264 / HEVC / 4:4:4 (QSV / MF / OpenH264) | H.264 / HEVC / 4:4:4 (Apple Silicon) | H.264 / HEVC | — | — | — | — |
-| **Tabs / Detach** | Yes (`TabWindow`) | Yes (`NSWindowTabGroup`) | Yes (multi-session viewer) | — | — | — | — |
-| **Virtual Display (up to 4)** | Yes (SudoVDA) | Yes (`CGVirtualDisplay`) | No | No | Requestable | Requestable | Requestable |
-| **Privacy Screen** | Overlay / physical off | `privacy-cover` | Backlight only (`/sys/class/backlight`) | No | Toggleable | Toggleable | Toggleable |
-| **Remote Unlock** | Yes | Unlocked-session lock screen only | Helper or in-process PAM fallback | — | Triggerable | Triggerable | Triggerable |
+| **Tabs / Detach** | Yes | Yes | Yes | — | — | — | — |
+| **Virtual Display (up to 4)** | Yes (SudoVDA) | Yes (native virtual display) | No | No | Requestable | Requestable | Requestable |
+| **Privacy Screen** | Overlay / physical off | Privacy cover | Backlight only (`/sys/class/backlight`) | No | Toggleable | Toggleable | Toggleable |
+| **Remote Unlock** | Yes | Unlocked-session lock screen only (rate-limited) | Helper or in-process PAM fallback | — | Triggerable | Triggerable | Triggerable |
 | **Gamepad** | ViGEm (4 slots) + passthrough | Controller passthrough only | No | — | Physical + Virtual | Physical only (up to 4) | Physical + Virtual |
 | **AI GUI Control** | UIA3 (`--bg` / `--vdisplay`) | AX (`shot` 14+, no `--bg`) | AT-SPI2 + Wayland/X11 (no `--bg` / `--vdisplay`) | No | — | — | — |
-| **EasyTier** | Plugin | Plugin | Plugin | Omitted | Plugin (SHA-256) | Bundled `xcframework` | Bundled `librc_easytier.so` |
-| **In-App Update** | Yes | Yes (writable `.app`) | Disabled (pkg manager) | Disabled | Yes (`latest.json`) | No (IPA / AltStore) | No (unsigned HAP) |
+| **EasyTier** | Plugin | Plugin | Plugin | Omitted | Plugin (SHA-256) | Bundled | Bundled |
+| **In-App Update** | Yes | Yes (writable `.app`) | Disabled (pkg manager) | Disabled | Yes | No (IPA / AltStore) | No (unsigned HAP) |
 
 - **General limits**: No Windows ARM64, web client, AV1 / VP9 encoding, true HDR, mic passthrough, USB / printer redirection, multi-controller sessions, or Wake-on-LAN; user-mode input may be blocked by strict anti-cheat games.
 - **macOS differences**: No host-side virtual gamepads, FileVault pre-login / logged-out LoginWindow, physical display remote DPI scaling, touch injection, or batch deployment; `shot` needs macOS 14+, Process Tap pre-mute audio needs macOS 14.2+ (13+ falls back to ScreenCaptureKit).
 - **Linux differences**: Desktop needs system FFmpeg and graphics libs; no virtual displays, physical screen-off, or gamepads (backlight privacy does not cover external monitors without `/sys/class/backlight`); Wayland is single-monitor, text-only clipboard, GNOME/KDE input only.
-- **Mobile differences**: iOS lacks on-screen virtual gamepads / Virtual KBM, suspends after ~30 s in background, and disables `yuv444` preference; HarmonyOS NEXT lacks game-mouse pointer lock, folder picker, system share-sheet receive, and passive clipboard sync (explicit paste control available).
+- **Mobile differences**: iOS lacks on-screen virtual gamepads / Virtual KBM, suspends after ~30 s in background, and does not support 4:4:4 color mode; HarmonyOS NEXT lacks game-mouse pointer lock, folder picker, system share-sheet receive, and passive clipboard sync (explicit paste control available).
 
 ---
 
@@ -98,7 +98,7 @@
 
 | Network Environment | Connection Method |
 | --- | --- |
-| Same LAN / Wi-Fi | Direct LAN (1–5 ms; discovery on `47821/UDP`, desktop node on `47820/UDP`) |
+| Same LAN / Wi-Fi | Direct LAN (1–5 ms; discovery on `47821/UDP`, node on `47820/UDP`) |
 | Home broadband / IPv6 or public IP | Direct / automatic hole-punching |
 | Strict corporate or campus networks | **Enable EasyTier** (plugin on desktop/Android, bundled on iOS/HarmonyOS; manual mesh on Linux headless) |
 | Still blocked, UDP blocked, or want steadiest link | **Self-host `rc-relay`** (`7843/UDP` fast path, auto TCP fallback) |
@@ -106,12 +106,12 @@
 > [!TIP]
 > **Can't connect across networks? Try in order: Direct → EasyTier → Self-Hosted Relay**
 >
-> - **Public node limits**: Public n0 relays only handle discovery and fallback—they **never carry file transfers** (`rc/files/2` rejects or cancels after a 7 s direct-upgrade grace window). EasyTier public peers **only discover devices** and cannot carry video or audio; if the plugin shows discovered peers with `0 direct`, sessions may close with `no direct path (code 8)`.
-> - **EasyTier advanced options**: Use the same room name and password (or scan `rcet1:` QR, max 512 chars). When direct fails, add a **self-hosted EasyTier relay (`relay_peer`)** with optional `secure_mode`, 32-byte Base64 `#pubkey=` pinning (forces `secure_mode`), and IPv6 toggle.
+> - **Public node limits**: Public n0 relays only handle discovery and fallback—they **never carry file transfers** (file transfers reject or cancel after a 7 s direct-upgrade grace window if no direct or self-hosted relay path is active). EasyTier public peers **only discover devices** and cannot carry video or audio; if the plugin shows discovered peers with `0 direct`, sessions may close with `no direct path (code 8)`.
+> - **EasyTier advanced options**: Use the same room name and password (or scan `rcet1:` QR, max 512 chars). When direct fails, add a **self-hosted EasyTier relay** with optional secure mode, 32-byte Base64 `#pubkey=` pinning (requires secure mode), and IPv6 toggle.
 > - **Lowest latency / all platforms**: Deploy your own `rc-relay` ([Section 5](#5-deploy-a-private-relay-required-when-p2p-fails)). Multi-relay setups support auto-selection, failover, and isolated per-relay sync workers so slow nodes never stall healthy relays.
 
 - **Weak-network & cross-border optimization**: QUIC + BBRv3 prioritizing control and audio with dynamic Reed-Solomon FEC.
-- **Network Diagnostics**: **Settings → Network Diagnostics** or `remote-control doctor` (desktop & mobile) checks IPv6, firewall, relay reachability, HTTP `Date` clock skew (≥10 min), and Fake-IP / split-route anomalies.
+- **Network Diagnostics**: **Settings → Network Diagnostics** or `remote-control doctor` (desktop & mobile) checks IPv6, firewall, relay reachability, and Fake-IP anomalies; desktop also checks HTTP `Date` clock skew (≥10 min) and split-route exits.
 
 ---
 
@@ -125,7 +125,7 @@ All packages are published on [GitHub Releases](https://github.com/Peteroooooooo
 - **macOS (13+)**: Download `remote-control-macos-arm64.zip` or `remote-control-macos-x86_64.zip` and move `Remote Control.app` to `/Applications`; CI supports fixed self-signed certificates for TCC persistence across upgrades—see [macOS Guide (Chinese)](docs/guides/macos.md).
 - **Linux (amd64 / arm64)**: Available as `remote-control-desktop_<ver>_<arch>.deb` (Ubuntu 24.04, X11 + Wayland), `remote-control-desktop_<ver>_<arch>-legacy.deb` (Debian 11/12 & Ubuntu 20.04+, X11), and `remote-control-headless_<ver>_<arch>.tar.gz` (terminal & file transfer)—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
 
-LAN devices appear automatically—click **Control** to connect; across networks, copy the connection code (or QR) and press `Ctrl+V` / `⌘V`. Click **Remember** and mark as **My Devices** for prompt-free access; the lobby includes a tabbed-session toggle and open-in-new-window, while the toolbar provides **1-screen-1-window**, display detach / dock-back, virtual displays, scaling, window pulling, and Privacy Screen.
+LAN devices appear automatically—click **Control** to connect; across networks, copy the connection code (or QR) and press `Ctrl+V` / `⌘V`. Click **Remember** and mark as **My Devices** for prompt-free access; the lobby includes a tabbed-session toggle and open-in-new-window, while the toolbar provides display detach / dock-back, virtual displays, scaling, window pulling, and Privacy Screen.
 
 ### 2. Control a Computer from Your Phone / Tablet (Android / iOS / HarmonyOS NEXT)
 
@@ -196,14 +196,14 @@ remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (re
 | `vdisplay [--key] <action>` | Manage virtual displays (Win / macOS: `status` / `add` / `list` / `close`; driver `install` / `uninstall` Win only) |
 | `deploy --config <file>` | Provision settings and install service from `deploy.toml` (Win only; `--key` / `--no-service`) |
 | `set [--key] <setting> <value> …` | Change settings (Win / macOS), see [section 6](#6-command-line-setup--batch-deployment-batch-deploy-windows-hosts-only) |
-| `install-service` / `uninstall-service` / `restart-service` | Install / remove / restart background service (Win only, admin; `install-service` accepts `--allow` / `--from-lobby`) |
+| `install-service` / `uninstall-service` / `restart-service` | Install / remove / restart background service (Win only, admin; `install-service` accepts `--allow`) |
 | `service-status` | Show background service status (Win only) |
 | `install-unlock-helper` / `uninstall-unlock-helper` | Install / remove lock-screen unlock helper (Linux desktop, `pkexec` / root) |
 | `doctor` | Network diagnostics (desktop only, omitted on Linux headless) |
 | `update` | Check and install updates (`--check` / `-y`; auto-replace on Win and writable macOS `.app`) |
 | `id [--key]` / `host` | Print device ID / stay online headless |
 
-> Note: On Windows, pass the full path to `remote-control.exe`. Linux headless omits `lobby`, `view`, `doctor`, `windows`, `shot`, `ui`, and desktop management subcommands.
+> Note: On Windows, pass the full path to `remote-control.exe`. Linux omits `code`, `vdisplay`, `set`, `deploy`, and Windows service subcommands (`devices` takes no flags and `update` directs to package-manager upgrades); Linux headless also omits `lobby`, `view`, `doctor`, and `install/uninstall-unlock-helper`, while still exposing `windows` / `shot` / `ui` as a client targeting remote desktop hosts.
 
 </details>
 
