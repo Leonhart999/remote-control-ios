@@ -1695,7 +1695,14 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                 }
                 win.toolbar.hwnd.store(0, Ordering::Relaxed);
-                native_ctx.toolbar.state.replace(None);
+                // WM_NCDESTROY can be re-entered while a synchronous window
+                // teardown or repaint still holds the toolbar state borrow.
+                // replace would panic in that case and abort the viewer.
+                // The next toolbar open replaces the stale state after the
+                // borrow has been released, so skipping this cleanup is safe.
+                if let Ok(mut state) = native_ctx.toolbar.state.try_borrow_mut() {
+                    *state = None;
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
