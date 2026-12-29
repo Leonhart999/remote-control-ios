@@ -671,6 +671,7 @@ fn main() -> Result<()> {
         tracing.init();
     }
     stats::now_us();
+    i18n::sync();
     setup_process();
     #[cfg(feature = "desktop")]
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));

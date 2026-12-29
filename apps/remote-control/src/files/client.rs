@@ -406,6 +406,7 @@ mod tests {
     #[test]
     fn text_send_error_translates_only_peer_application_close() {
         use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, ReadExactError};
+        crate::i18n::sync();
 
         let receipt_error = |error| anyhow::Error::new(ReadExactError::from(ReadError::ConnectionLost(error)));
         let denied = receipt_error(ConnectionError::ApplicationClosed(ApplicationClose {
@@ -421,6 +422,7 @@ mod tests {
     #[test]
     fn dial_classifies_policy_peer_close_and_network_interruption() {
         use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, ReadExactError};
+        crate::i18n::sync();
         let closed = |code: u32| anyhow::Error::new(ReadExactError::from(ReadError::ConnectionLost(
             ConnectionError::ApplicationClosed(ApplicationClose { error_code: code.into(), reason: "closed".into() })
         ))).context("identify");
@@ -514,6 +516,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_text_rejection_reports_localized_ui_error() -> Result<()> {
+        crate::i18n::sync();
         let (a, b, client, server) = text_loopback().await?;
         let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let dial: Arc<Dial> = Arc::new(move |_| {

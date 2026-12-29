@@ -95,8 +95,13 @@ pub fn system_lang() -> Lang {
     }
 }
 
+pub fn sync() {
+    rc_proto::i18n::set_english(is_en());
+}
+
 pub fn set_pref(pref: LangPref) {
     PREF.store(pref.to_u8(), Ordering::Relaxed);
+    sync();
 }
 
 pub fn pref() -> LangPref {
