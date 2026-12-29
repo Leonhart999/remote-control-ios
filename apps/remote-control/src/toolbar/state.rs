@@ -439,7 +439,7 @@ pub(super) struct TabDragState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DragPreviewMeta {
     pub(super) title: String,
-    pub(super) screen_labels: Vec<String>,
+    pub(super) screen_numbers: Vec<String>,
 }
 
 thread_local! {
@@ -454,12 +454,25 @@ pub(super) fn drag_preview_meta() -> DragPreviewMeta {
     DRAG_PREVIEW_META.with(|cell| cell.borrow().clone())
 }
 
-/// Animated gap + ghost tab pill state for cross-window drag-to-merge preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MergePreviewKind {
+    Tab {
+        insert_idx: usize,
+        title: String,
+        screen_numbers: Vec<String>,
+    },
+    Screen {
+        session_id: crate::tabs::SessionId,
+        display_id: String,
+        is_virtual: bool,
+        short_number: String,
+    },
+}
+
+/// Animated gap + ghost pill state for cross-window tab merge and display dock-back preview.
 #[derive(Clone, Debug)]
 pub(super) struct MergePreviewAnim {
-    pub(super) insert_idx: usize,
-    pub(super) title: String,
-    pub(super) screen_labels: Vec<String>,
+    pub(super) kind: MergePreviewKind,
     pub(super) start_progress: f32,
     pub(super) target_progress: f32,
     pub(super) started_at: Instant,
@@ -468,11 +481,9 @@ pub(super) struct MergePreviewAnim {
 }
 
 impl MergePreviewAnim {
-    pub(super) fn open(insert_idx: usize, title: String, screen_labels: Vec<String>, now: Instant) -> Self {
+    pub(super) fn open(kind: MergePreviewKind, now: Instant) -> Self {
         Self {
-            insert_idx,
-            title,
-            screen_labels,
+            kind,
             start_progress: 0.0,
             target_progress: 1.0,
             started_at: now,
@@ -488,17 +499,9 @@ impl MergePreviewAnim {
         (self.progress - self.target_progress).abs() < 1e-4
     }
 
-    pub(super) fn set_target(
-        &mut self,
-        insert_idx: usize,
-        title: String,
-        screen_labels: Vec<String>,
-        now: Instant,
-    ) {
+    pub(super) fn set_target(&mut self, kind: MergePreviewKind, now: Instant) {
         self.advance(now);
-        self.insert_idx = insert_idx;
-        self.title = title;
-        self.screen_labels = screen_labels;
+        self.kind = kind;
         if self.target_progress < 0.5 {
             self.start_progress = self.progress;
             self.target_progress = 1.0;

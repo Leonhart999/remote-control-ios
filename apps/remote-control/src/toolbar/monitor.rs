@@ -1,7 +1,7 @@
 //! Display, virtual-display, More (`···`), and No-Display popup layouts and painting.
 
 use windows::Win32::{
-    Foundation::{POINT, RECT},
+    Foundation::{COLORREF, POINT, RECT},
     Graphics::Gdi::HFONT,
 };
 
@@ -885,6 +885,38 @@ pub(super) fn no_display_card_layout_with_dc(
     MonLayout { size: (w, y + pad), elems }
 }
 
+fn paint_display_glyph(c: &Canvas, ox: f32, oy: f32, s: f32, sw: f32, is_virtual: bool, col: COLORREF, alpha: f32) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let pt = |x: f32, y: f32| (ox + x * s, oy + y * s);
+    let seg = |a: (f32, f32), b: (f32, f32)| c.aa_segment(pt(a.0, a.1), pt(b.0, b.1), sw, col, alpha);
+    if !is_virtual {
+        c.aa_round_rect_stroke([ox + 1.4 * s, oy + 2.0 * s, ox + 12.6 * s, oy + 9.2 * s], 1.6 * s, sw, col, alpha);
+        seg((7.0, 9.2), (7.0, 11.4));
+        seg((4.6, 11.4), (9.4, 11.4));
+    } else {
+        let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
+            c.aa_arc(ox + x * s, oy + y * s, r * s, start, sweep, sw, col, alpha);
+        };
+        arc(3.4, 4.3, 1.8, PI, FRAC_PI_2);
+        arc(10.6, 4.3, 1.8, -FRAC_PI_2, FRAC_PI_2);
+        arc(10.6, 9.7, 1.8, 0.0, FRAC_PI_2);
+        arc(3.4, 9.7, 1.8, FRAC_PI_2, FRAC_PI_2);
+        seg((5.8, 2.5), (8.2, 2.5));
+        seg((5.8, 11.5), (8.2, 11.5));
+        seg((1.6, 6.65), (1.6, 7.35));
+        seg((12.4, 6.65), (12.4, 7.35));
+    }
+}
+
+pub(super) fn paint_display_icon(
+    c: &Canvas, cx: f32, cy: f32, size: f32, is_virtual: bool, col: COLORREF, alpha: f32,
+) {
+    c.flush();
+    let s = size / 14.0;
+    let sw = (1.35 * s).max(1.0);
+    paint_display_glyph(c, cx - 7.0 * s, cy - 7.0 * s, s, sw, is_virtual, col, alpha);
+}
+
 pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind: ActionIconKind, color: u32) {
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -1038,23 +1070,8 @@ pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy
             seg((7.0, 7.0), (7.0, 8.1));
             disc(7.0, 9.95, 0.78);
         }
-        ActionIconKind::Display => {
-            // Sleek macOS widescreen display (`display`).
-            rrect(1.4, 2.0, 12.6, 9.2, 1.6);
-            seg((7.0, 9.2), (7.0, 11.4));
-            seg((4.6, 11.4), (9.4, 11.4));
-        }
-        ActionIconKind::VirtualDisplay => {
-            // Symmetrical dashed rounded rectangle (`rectangle.dashed`) with uniform gaps.
-            arc(3.4, 4.3, 1.8, PI, FRAC_PI_2);
-            arc(10.6, 4.3, 1.8, -FRAC_PI_2, FRAC_PI_2);
-            arc(10.6, 9.7, 1.8, 0.0, FRAC_PI_2);
-            arc(3.4, 9.7, 1.8, FRAC_PI_2, FRAC_PI_2);
-            seg((5.8, 2.5), (8.2, 2.5));
-            seg((5.8, 11.5), (8.2, 11.5));
-            seg((1.6, 6.65), (1.6, 7.35));
-            seg((12.4, 6.65), (12.4, 7.35));
-        }
+        ActionIconKind::Display => paint_display_glyph(c, ox, oy, s, sw, false, col, 1.0),
+        ActionIconKind::VirtualDisplay => paint_display_glyph(c, ox, oy, s, sw, true, col, 1.0),
         ActionIconKind::Viewfinder => {
             // Four rounded corner brackets (`viewfinder`).
             arc(3.6, 3.6, 1.8, PI, FRAC_PI_2);

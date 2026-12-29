@@ -43,7 +43,9 @@ pub use actions::{
     set_file_jobs, set_file_transfer, update, wants_keyboard,
 };
 pub(crate) use actions::{dock_caption_accepts, drop_caption_accepts, drop_index_in_ui, scroll_tabs};
-pub(crate) use actions::{set_tab_drop_preview, WM_APP_TAB_PREVIEW};
+pub(crate) use actions::{
+    clear_dock_preview, set_dock_screen_preview, set_tab_drop_preview, WM_APP_TAB_PREVIEW,
+};
 pub use layout::paint_caption;
 pub(crate) use layout::publish_caption;
 pub use state::{CAPTION, Tone, caption_bg};

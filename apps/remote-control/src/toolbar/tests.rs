@@ -1170,7 +1170,10 @@ fn merge_preview_anim_ease_out_cubic_and_120ms_open_100ms_collapse() {
     assert!((eased(1.0) - 1.0).abs() < 1e-6);
 
     let t0 = Instant::now();
-    let mut anim = MergePreviewAnim::open(1, "Host B".into(), Vec::new(), t0);
+    let mut anim = MergePreviewAnim::open(
+        MergePreviewKind::Tab { insert_idx: 1, title: "Host B".into(), screen_numbers: Vec::new() },
+        t0,
+    );
     assert!(anim.is_opening());
     assert!(!anim.is_settled());
 
@@ -1194,14 +1197,20 @@ fn merge_preview_anim_ease_out_cubic_and_120ms_open_100ms_collapse() {
 
     // Mid-flight reversal from collapsing back to opening preserves current progress.
     let t2 = t1 + Duration::from_millis(200);
-    let mut rev = MergePreviewAnim::open(0, "Host C".into(), Vec::new(), t2);
+    let mut rev = MergePreviewAnim::open(
+        MergePreviewKind::Tab { insert_idx: 0, title: "Host C".into(), screen_numbers: Vec::new() },
+        t2,
+    );
     assert!(!rev.advance(t2 + MERGE_OPEN_DURATION));
     rev.collapse(t2 + Duration::from_millis(150));
     rev.advance(t2 + Duration::from_millis(170));
     let mid_p = rev.progress;
     assert!(mid_p > 0.1 && mid_p < 0.9);
-    rev.set_target(2, "Host C".into(), Vec::new(), t2 + Duration::from_millis(170));
-    assert_eq!(rev.insert_idx, 2);
+    rev.set_target(
+        MergePreviewKind::Tab { insert_idx: 2, title: "Host C".into(), screen_numbers: Vec::new() },
+        t2 + Duration::from_millis(170),
+    );
+    assert!(matches!(rev.kind, MergePreviewKind::Tab { insert_idx: 2, .. }));
     assert!(rev.is_opening());
     assert!((rev.progress - mid_p).abs() < 1e-4);
     assert!(!rev.advance(t2 + Duration::from_millis(170) + MERGE_OPEN_DURATION));
@@ -1273,4 +1282,36 @@ fn merge_ghost_layout_matches_committed_slot_at_full_progress() {
     assert_eq!(g1.ghost_rect, rect(110, top, 110 + real_w, bottom));
     // Neighbor at index 1 slides right to land immediately after ghost + gap.
     assert_eq!(slots[1].2.left + g1.shift_px, g1.ghost_rect.right + gap);
+}
+
+#[test]
+fn screen_dock_preview_expands_only_owning_capsule() {
+    use crate::tabs::SessionId;
+
+    let px = |v: i32| v;
+    let mut c = Canvas::offscreen(800, CAPTION, rgb(PAL_DARK.bar_bg));
+    let font = c.font(px(IN_CAPTION.font), false);
+
+    let chip_w = screen_chip_width(&c, &px, font, "1");
+    assert!(chip_w >= px(32));
+
+    let t0 = Instant::now();
+    let kind = MergePreviewKind::Screen {
+        session_id: SessionId(1),
+        display_id: "vdisp-1".into(),
+        is_virtual: true,
+        short_number: "1".into(),
+    };
+    let mut anim = MergePreviewAnim::open(kind.clone(), t0);
+    assert!(anim.is_opening());
+    assert!(!anim.advance(t0 + MERGE_OPEN_DURATION));
+    assert!((anim.progress - 1.0).abs() < 1e-6);
+    assert_eq!(anim.kind, kind);
+
+    // Same target while opening is a no-op; collapse settles to 0 in 100ms.
+    let t1 = t0 + std::time::Duration::from_millis(150);
+    anim.collapse(t1);
+    assert!(!anim.is_opening());
+    assert!(!anim.advance(t1 + MERGE_CLOSE_DURATION));
+    assert!((anim.progress - 0.0).abs() < 1e-6);
 }

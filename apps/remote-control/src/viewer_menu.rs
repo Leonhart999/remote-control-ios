@@ -39,15 +39,23 @@ pub(crate) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
     display_label(displays, index, false)
 }
 
+pub(crate) fn display_number(displays: &[MonitorDesc], index: usize) -> usize {
+    let Some(m) = displays.get(index) else { return 0 };
+    if m.is_virtual && m.slot > 0 {
+        usize::from(m.slot)
+    } else {
+        displays[..=index].iter().filter(|d| d.is_virtual == m.is_virtual).count()
+    }
+}
+
 fn display_label(displays: &[MonitorDesc], index: usize, compact: bool) -> String {
     let Some(m) = displays.get(index) else { return String::new() };
-    let ordinal = || displays[..=index].iter().filter(|d| d.is_virtual == m.is_virtual).count();
+    let n = display_number(displays, index);
     if !m.is_virtual {
         if compact && m.primary { return tr("主屏", "Primary").into(); }
         let name = if m.primary { tr("主屏", "Primary Display") } else { tr("屏幕", "Display") };
-        return format!("{name} {}", ordinal());
+        return format!("{name} {n}");
     }
-    let n = if m.slot > 0 { usize::from(m.slot) } else { ordinal() };
     if compact { return format!("{} {n}", tr("虚拟屏", "Virtual")); }
     let kind = if m.kind == VDISP_KIND_PERSISTENT { tr("常驻", "Pinned") }
         else if m.kind == VDISP_KIND_AUTO || m.protected { tr("兜底", "Fallback") }
@@ -60,6 +68,8 @@ pub(crate) struct MonitorChip {
     pub(crate) index: usize,
     pub(crate) display_id: String,
     pub(crate) label: String,
+    pub(crate) short_number: String,
+    pub(crate) is_virtual: bool,
     pub(crate) active: bool,
     pub(crate) locked_by_privacy: bool,
 }
@@ -101,7 +111,7 @@ pub(crate) fn monitor_tab_labels(
     displays: &[MonitorDesc], current: usize, detached: bool, detached_ids: &HashSet<String>,
     locked: impl Fn(&MonitorDesc, bool) -> bool,
 ) -> Vec<MonitorChip> {
-    if detached || remaining_display_count(displays, detached_ids) <= 1 { return Vec::new(); }
+    if detached || displays.len() <= 1 { return Vec::new(); }
     let mut chips = monitor_chips(displays, current, true, locked);
     chips.retain(|chip| !is_display_detached(detached_ids, &displays[chip.index]));
     chips
@@ -135,8 +145,13 @@ fn monitor_chips(
     displays.iter().enumerate().map(|(i, display)| {
         let active = i == current;
         MonitorChip {
-            index: i, display_id: display.id.clone(), label: display_label(displays, i, compact),
-            active, locked_by_privacy: locked(display, active),
+            index: i,
+            display_id: display.id.clone(),
+            label: display_label(displays, i, compact),
+            short_number: display_number(displays, i).to_string(),
+            is_virtual: display.is_virtual,
+            active,
+            locked_by_privacy: locked(display, active),
         }
     }).collect()
 }
@@ -432,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_chips_keep_source_rows_and_labels_and_collapse_at_one() {
+    fn detached_chips_keep_source_rows_and_labels_while_multi_display() {
         let list = [display("a"), display("b"), display(""), display("d")];
         let mut detached = HashSet::from(["b".to_owned(), String::new()]);
         let labels = |ids: &HashSet<String>| monitor_tab_labels(&list, 2, false, ids, |_, _| false);
@@ -440,10 +455,19 @@ mod tests {
         assert_eq!(chips.iter().map(|c| c.index).collect::<Vec<_>>(), [0, 2, 3]);
         assert!(chips[1].active);
         assert_eq!(chips[1].label, tr("屏幕 3", "Display 3"));
+        assert_eq!(chips[1].short_number, "3");
+        assert!(!chips[1].is_virtual);
         assert_eq!(remaining_display_count(&list, &detached), 3);
+        // When a multi-display host has only 1 remaining display in the parent, keep its chip visible
+        // so the parent capsule stays stable when docking detached displays back.
         detached.extend(["a".to_owned(), "d".to_owned()]);
         assert_eq!(remaining_display_count(&list, &detached), 1);
-        assert!(labels(&detached).is_empty());
+        let last = labels(&detached);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].index, 2);
+        assert!(last[0].active);
+        // A true single-display host still hides screen chips.
+        assert!(monitor_tab_labels(&list[..1], 0, false, &HashSet::new(), |_, _| false).is_empty());
         assert_eq!(monitor_bar_state(&list, 2, false, |_, _| false).chips.len(), 4);
     }
 

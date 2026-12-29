@@ -1228,6 +1228,7 @@ pub(crate) fn on_child_dock_msg(owner: &DockOwner, child_pid: u32, ticket: u64, 
     let (display, point) = match msg {
         ChildMsg::TryDock { display, x, y } => (display, Some((x, y))),
         ChildMsg::DockNow { display } => (display, None),
+        ChildMsg::DockPreview { .. } | ChildMsg::DockPreviewClear => return,
     };
     if ticket == 0 { return; }
     let dock = PendingDock { ticket, pid: child_pid, display, offered: Instant::now() };

@@ -41,46 +41,14 @@ const WM_APP_DISPLAY_RESTORED: u32 = WM_APP + 4;
 const WM_APP_FILES_SENT: u32 = WM_APP + 5;
 pub(crate) const WM_APP_TAB_PREVIEW: u32 = WM_APP + 65;
 
-/// Applies a transient insertion marker on the receiving window only. The
-/// marker is UI state and is never consulted by merge/reorder commit paths.
-pub(crate) fn set_tab_drop_preview(index: Option<usize>, snap_clear: bool) {
-    let now = Instant::now();
-    let bar_hwnd = toolbar();
-    let action = with(|s| {
-        let snap_clear = index.is_none() && snap_clear;
-        if s.merge_preview == index && !snap_clear {
-            return None;
-        }
-        s.merge_preview = index;
-        let mut need_timer = false;
-        let mut show_proxy = false;
-        match index {
-            Some(idx) => {
-                let meta = drag_preview_meta();
-                if let Some(anim) = s.merge_anim.as_mut() {
-                    anim.set_target(idx, meta.title, meta.screen_labels, now);
-                } else {
-                    s.merge_anim = Some(MergePreviewAnim::open(idx, meta.title, meta.screen_labels, now));
-                }
-                need_timer = s.merge_anim.as_ref().is_some_and(|a| !a.is_settled());
-                show_proxy = !s.full;
-            }
-            None => {
-                if snap_clear || s.merge_anim.is_none() {
-                    s.merge_anim = None;
-                    need_timer = false;
-                    show_proxy = false;
-                } else if let Some(anim) = s.merge_anim.as_mut() {
-                    anim.collapse(now);
-                    need_timer = !anim.is_settled();
-                    show_proxy = !s.full && anim.progress > 1e-4;
-                }
-            }
-        }
-        Some((s.owner, s.proxy_hwnd, s.full, need_timer, show_proxy))
-    })
-    .flatten();
-    let Some((owner, proxy_hwnd, full, need_timer, show_proxy)) = action else { return; };
+fn apply_merge_preview_step(
+    bar_hwnd: HWND,
+    owner: HWND,
+    proxy_hwnd: HWND,
+    full: bool,
+    need_timer: bool,
+    show_proxy: bool,
+) {
     if !bar_hwnd.is_invalid() {
         unsafe {
             if need_timer {
@@ -105,6 +73,115 @@ pub(crate) fn set_tab_drop_preview(index: Option<usize>, snap_clear: bool) {
     }
 }
 
+/// Applies a transient insertion marker on the receiving window only. The
+/// marker is UI state and is never consulted by merge/reorder commit paths.
+pub(crate) fn set_tab_drop_preview(index: Option<usize>, snap_clear: bool) {
+    let now = Instant::now();
+    let bar_hwnd = toolbar();
+    let action = with(|s| {
+        let snap_clear = index.is_none() && snap_clear;
+        if s.merge_preview == index
+            && !snap_clear
+            && (index.is_some() || s.merge_anim.is_none())
+        {
+            return None;
+        }
+        s.merge_preview = index;
+        let mut need_timer = false;
+        let mut show_proxy = false;
+        match index {
+            Some(idx) => {
+                let meta = drag_preview_meta();
+                let kind = MergePreviewKind::Tab {
+                    insert_idx: idx,
+                    title: meta.title,
+                    screen_numbers: meta.screen_numbers,
+                };
+                if let Some(anim) = s.merge_anim.as_mut() {
+                    anim.set_target(kind, now);
+                } else {
+                    s.merge_anim = Some(MergePreviewAnim::open(kind, now));
+                }
+                need_timer = s.merge_anim.as_ref().is_some_and(|a| !a.is_settled());
+                show_proxy = !s.full;
+            }
+            None => {
+                if snap_clear || s.merge_anim.is_none() {
+                    s.merge_anim = None;
+                } else if let Some(anim) = s.merge_anim.as_mut() {
+                    anim.collapse(now);
+                    need_timer = !anim.is_settled();
+                    show_proxy = !s.full && anim.progress > 1e-4;
+                }
+            }
+        }
+        Some((s.owner, s.proxy_hwnd, s.full, need_timer, show_proxy))
+    })
+    .flatten();
+    if let Some((owner, proxy_hwnd, full, need_timer, show_proxy)) = action {
+        apply_merge_preview_step(bar_hwnd, owner, proxy_hwnd, full, need_timer, show_proxy);
+    }
+}
+
+/// Shows an inline ghost screen chip inside the owning device's capsule while
+/// a detached display child window is dragged over the parent's title bar.
+pub(crate) fn set_dock_screen_preview(
+    session_id: crate::tabs::SessionId,
+    display_id: String,
+    is_virtual: bool,
+    short_number: String,
+) {
+    let now = Instant::now();
+    let bar_hwnd = toolbar();
+    let kind = MergePreviewKind::Screen { session_id, display_id, is_virtual, short_number };
+    let action = with(|s| {
+        if s.full {
+            return None;
+        }
+        if s.merge_anim.as_ref().is_some_and(|a| a.kind == kind && a.is_opening()) {
+            return None;
+        }
+        s.merge_preview = None;
+        if let Some(anim) = s.merge_anim.as_mut() {
+            anim.set_target(kind, now);
+        } else {
+            s.merge_anim = Some(MergePreviewAnim::open(kind, now));
+        }
+        let need_timer = s.merge_anim.as_ref().is_some_and(|a| !a.is_settled());
+        Some((s.owner, s.proxy_hwnd, s.full, need_timer, true))
+    })
+    .flatten();
+    if let Some((owner, proxy_hwnd, full, need_timer, show_proxy)) = action {
+        apply_merge_preview_step(bar_hwnd, owner, proxy_hwnd, full, need_timer, show_proxy);
+    }
+}
+
+/// Collapses or immediately clears an active display dock-back preview.
+pub(crate) fn clear_dock_preview(snap_clear: bool) {
+    let now = Instant::now();
+    let bar_hwnd = toolbar();
+    let action = with(|s| {
+        let is_screen = s.merge_anim.as_ref().is_some_and(|a| matches!(a.kind, MergePreviewKind::Screen { .. }));
+        if !is_screen {
+            return None;
+        }
+        let (need_timer, show_proxy) = if snap_clear {
+            s.merge_anim = None;
+            (false, false)
+        } else if let Some(anim) = s.merge_anim.as_mut() {
+            anim.collapse(now);
+            (!anim.is_settled(), !s.full && anim.progress > 1e-4)
+        } else {
+            (false, false)
+        };
+        Some((s.owner, s.proxy_hwnd, s.full, need_timer, show_proxy))
+    })
+    .flatten();
+    if let Some((owner, proxy_hwnd, full, need_timer, show_proxy)) = action {
+        apply_merge_preview_step(bar_hwnd, owner, proxy_hwnd, full, need_timer, show_proxy);
+    }
+}
+
 fn animate_merge_preview(bar_hwnd: HWND) {
     let now = Instant::now();
     let step = with(|s| {
@@ -119,22 +196,8 @@ fn animate_merge_preview(bar_hwnd: HWND) {
             (s.owner, s.proxy_hwnd, s.full, running, !s.full)
         }
     });
-    let Some((owner, proxy_hwnd, full, running, show_proxy)) = step else { return; };
-    if !running {
-        unsafe {
-            let _ = KillTimer(Some(bar_hwnd), TIMER_MERGE_ANIM);
-        }
-    }
-    if full {
-        hide_caption_proxy(proxy_hwnd);
-        sync_ui(bar_hwnd, SyncDirty::BAR_AND_TIP);
-    } else {
-        invalidate_caption(owner);
-        if show_proxy {
-            paint_caption_proxy(owner, proxy_hwnd);
-        } else {
-            hide_caption_proxy(proxy_hwnd);
-        }
+    if let Some((owner, proxy_hwnd, full, running, show_proxy)) = step {
+        apply_merge_preview_step(bar_hwnd, owner, proxy_hwnd, full, running, show_proxy);
     }
 }
 
@@ -928,7 +991,7 @@ fn publish_drag_preview_meta(session_id: crate::tabs::SessionId) {
         .and_then(|strip| {
             strip.tabs.into_iter().find(|t| t.id == session_id).map(|t| DragPreviewMeta {
                 title: t.title,
-                screen_labels: t.screens.into_iter().map(|s| s.label).collect(),
+                screen_numbers: t.screens.into_iter().map(|s| s.short_number).collect(),
             })
         })
         .unwrap_or_default();
@@ -1268,6 +1331,7 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             } && (end.left, end.top) != (start.left, start.top) {
                 if window::detached() {
                     window::propose_display_dock(hwnd, pt);
+                    merged = true;
                 } else if let Some((session, 1)) = window::current_tab_group()
                     && let Some((target, _, index)) = window::find_merge_target(session, pt)
                 {
@@ -1277,7 +1341,11 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 }
             }
             if !merged {
-                clear_single_move_preview(false);
+                if window::detached() {
+                    window::clear_display_dock_preview(hwnd, true);
+                } else {
+                    clear_single_move_preview(false);
+                }
             }
             Some(result)
         }
@@ -1293,10 +1361,14 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 s.in_nc_move
             })
             .unwrap_or(false);
-            if in_nc_move && let Some(session_id) = single_session {
+            if in_nc_move {
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                    update_single_move_preview(session_id, pt);
+                    if child {
+                        window::preview_display_dock(hwnd, pt);
+                    } else if let Some(session_id) = single_session {
+                        update_single_move_preview(session_id, pt);
+                    }
                 }
             }
             None

@@ -508,9 +508,18 @@ fn window_caption(hwnd: HWND) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
+pub(super) fn screen_chip_width(
+    c: &Canvas,
+    px: &dyn Fn(i32) -> i32,
+    f: HFONT,
+    short_number: &str,
+) -> i32 {
+    px(14) + px(13) + px(3) + c.text_width(short_number, f) + px(2)
+}
+
 pub(super) fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
     let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
-    let screens: i32 = tab.screens.iter().map(|s| c.text_width(&s.label, f) + px(16)).sum();
+    let screens: i32 = tab.screens.iter().map(|s| screen_chip_width(c, px, f, &s.short_number)).sum();
     px(40) + name + screens
 }
 
@@ -519,11 +528,11 @@ pub(super) fn ghost_group_width(
     px: &dyn Fn(i32) -> i32,
     f: HFONT,
     title: &str,
-    screen_labels: &[String],
+    screen_numbers: &[String],
 ) -> i32 {
     let display = if title.is_empty() { tr("远程设备", "Remote") } else { title };
     let name = c.text_width(display, f).clamp(px(40), px(144));
-    let screens: i32 = screen_labels.iter().map(|s| c.text_width(s, f) + px(16)).sum();
+    let screens: i32 = screen_numbers.iter().map(|s| screen_chip_width(c, px, f, s)).sum();
     px(40) + name + screens
 }
 
@@ -579,6 +588,93 @@ fn draw_ghost_pill(c: &Canvas, p: &Paint, ghost: &MergeGhostLayout, title: &str,
         let label = if title.is_empty() { tr("远程设备", "Remote") } else { title };
         c.text_alpha(&rect(title_l, r.top, title_r, r.bottom), label, p.font, rgb(p.pal.text2), 0.80 * ghost.alpha, false);
     }
+}
+
+fn draw_screen_chip_content(
+    c: &Canvas,
+    p: &Paint,
+    r: &RECT,
+    is_virtual: bool,
+    short_number: &str,
+    fg: COLORREF,
+    alpha: f32,
+) {
+    let px = p.px;
+    let icon_w = px(13);
+    let icon_gap = px(3);
+    let num_w = c.text_width(short_number, p.font);
+    let content_w = icon_w + icon_gap + num_w;
+    if r.right - r.left >= content_w + px(4) {
+        let start_x = (r.left + r.right - content_w) / 2;
+        let num_r = rect(start_x + icon_w + icon_gap, r.top, r.right, r.bottom);
+        if alpha >= 0.999 {
+            c.text(&num_r, short_number, p.font, fg, false);
+        } else {
+            c.text_alpha(&num_r, short_number, p.font, fg, alpha, false);
+        }
+        paint_display_icon(
+            c,
+            start_x as f32 + icon_w as f32 / 2.0,
+            (r.top + r.bottom) as f32 / 2.0,
+            (p.pf)(13.0),
+            is_virtual,
+            fg,
+            alpha,
+        );
+    } else if alpha >= 0.999 {
+        c.text(r, short_number, p.font, fg, true);
+    } else {
+        c.text_alpha(r, short_number, p.font, fg, alpha, true);
+    }
+}
+
+fn draw_dashed_pill_border(c: &Canvas, r: &RECT, sw: f32, col: COLORREF, alpha: f32, dash: f32, gap: f32) {
+    use std::f32::consts::PI;
+    c.flush();
+    let l = r.left as f32 + 0.5;
+    let t = r.top as f32 + 0.5;
+    let rr = r.right as f32 - 0.5;
+    let b = r.bottom as f32 - 0.5;
+    let rad = ((rr - l).min(b - t) * 0.5).max(1.0);
+    let cy = (t + b) * 0.5;
+    // Left and right rounded endcaps in two symmetric dashed arcs each.
+    c.aa_arc(l + rad, cy, rad, PI * 0.62, PI * 0.34, sw, col, alpha);
+    c.aa_arc(l + rad, cy, rad, PI * 1.04, PI * 0.34, sw, col, alpha);
+    c.aa_arc(rr - rad, cy, rad, -PI * 0.38, PI * 0.34, sw, col, alpha);
+    c.aa_arc(rr - rad, cy, rad, PI * 0.04, PI * 0.34, sw, col, alpha);
+    // Top and bottom dashed horizontal spans.
+    let mut x = l + rad + gap * 0.5;
+    let end = rr - rad - gap * 0.5;
+    while x < end {
+        let x2 = (x + dash).min(end);
+        c.aa_segment((x, t), (x2, t), sw, col, alpha);
+        c.aa_segment((x, b), (x2, b), sw, col, alpha);
+        x += dash + gap;
+    }
+}
+
+fn draw_ghost_screen_chip(
+    c: &Canvas,
+    p: &Paint,
+    r: &RECT,
+    is_virtual: bool,
+    short_number: &str,
+    alpha: f32,
+    light: bool,
+) {
+    let px = p.px;
+    if r.right - r.left < px(10) || alpha <= 0.02 {
+        return;
+    }
+    let chip_r = (r.right - r.left).min(r.bottom - r.top) / 2;
+    let (fill_rgb, fill_a, rim_a) = if light {
+        (rgb(0x000000), 0.055 * alpha, 0.28 * alpha)
+    } else {
+        (rgb(0xffffff), 0.08 * alpha, 0.34 * alpha)
+    };
+    c.round_alpha(r, chip_r, Some((fill_rgb, fill_a)), None);
+    draw_dashed_pill_border(c, r, (p.pf)(1.1).max(1.0), fill_rgb, rim_a, (p.pf)(3.5), (p.pf)(2.5));
+    draw_screen_chip_content(c, p, r, is_virtual, short_number, rgb(p.pal.text2), 0.85 * alpha);
 }
 
 fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) -> i32 {
@@ -643,26 +739,48 @@ fn draw_groups(
         bx += width + gap;
     }
 
-    let ghost = merge_anim
+    let tab_ghost = merge_anim
         .filter(|anim| anim.progress > 0.001)
-        .and_then(|anim| {
-            let anchor_x = row.slots.iter().find(|(i, _, _)| *i == anim.insert_idx).map_or(bx, |(_, _, r)| r.left);
-            if right - anchor_x < px(8) {
-                return None;
+        .and_then(|anim| match &anim.kind {
+            MergePreviewKind::Tab { insert_idx, title, screen_numbers } => {
+                let anchor_x = row.slots.iter().find(|(i, _, _)| *i == *insert_idx).map_or(bx, |(_, _, r)| r.left);
+                if right - anchor_x < px(8) {
+                    return None;
+                }
+                let full_w = ghost_group_width(c, px, p.font, title, screen_numbers);
+                Some((
+                    compute_merge_ghost_layout(
+                        &row.slots, bx, top, bottom, gap, right, *insert_idx, full_w, anim.progress,
+                    ),
+                    title.as_str(),
+                ))
             }
-            let full_w = ghost_group_width(c, px, p.font, &anim.title, &anim.screen_labels);
-            Some(compute_merge_ghost_layout(
-                &row.slots, bx, top, bottom, gap, right, anim.insert_idx, full_w, anim.progress,
-            ))
+            MergePreviewKind::Screen { .. } => None,
+        });
+
+    let screen_ghost = merge_anim
+        .filter(|anim| anim.progress > 0.001)
+        .and_then(|anim| match &anim.kind {
+            MergePreviewKind::Screen { session_id, is_virtual, short_number, .. } => {
+                let target_offset = tabs.iter().position(|t| t.id == *session_id)?;
+                let (base_x, width) = base_positions[target_offset];
+                let full_extra = screen_chip_width(c, px, p.font, short_number)
+                    .min((right - (base_x + width)).max(0));
+                let extra_w = (full_extra as f32 * anim.progress).round() as i32;
+                (extra_w > 0).then_some((target_offset, extra_w, *is_virtual, short_number.as_str(), anim.progress))
+            }
+            MergePreviewKind::Tab { .. } => None,
         });
 
     for (offset, (tab, &(base_x, width))) in tabs.iter().zip(&base_positions).enumerate() {
-        let shift = ghost.as_ref().map_or(0, |g| if start + offset >= g.insert_idx { g.shift_px } else { 0 });
+        let shift = tab_ghost.as_ref().map_or(0, |(g, _)| if start + offset >= g.insert_idx { g.shift_px } else { 0 })
+            + screen_ghost.map_or(0, |(target_off, extra_w, ..)| if offset > target_off { extra_w } else { 0 });
+        let self_extra = screen_ghost.map_or(0, |(target_off, extra_w, ..)| if offset == target_off { extra_w } else { 0 });
         let tx = base_x + shift;
         if tx + px(24) > right {
             continue;
         }
-        let group = rect(tx, top, (tx + width).min(right), bottom);
+        let group = rect(tx, top, (tx + width + self_extra).min(right), bottom);
         let active = tab.id == strip.active;
         let close = Hot::TabClose(tab.id);
         let hot = hover == Some(Hot::Tab(tab.id)) || hover == Some(close)
@@ -720,14 +838,15 @@ fn draw_groups(
 
         let text_l = tx + px(10);
         let end = if hosted { cr.left - px(3) } else { group.right - px(4) };
-        let room = end - text_l;
+        let screens_end = (end - self_extra).max(text_l);
+        let room = screens_end - text_l;
         let screens = &tab.screens;
         let n = screens.len() as i32;
-        let label_width: i32 = screens.iter().map(|s| c.text_width(&s.label, p.font) + px(16)).sum();
+        let label_width: i32 = screens.iter().map(|s| screen_chip_width(c, px, p.font, &s.short_number)).sum();
         let compact = label_width + px(42) > room;
         let screen_width = if compact { (room - px(34)).max(0).min(n * px(30)) } else { label_width };
         let visible = n.min(screen_width / px(22));
-        let mut sx = if visible > 0 { end - screen_width } else { end };
+        let mut sx = if visible > 0 { screens_end - screen_width } else { screens_end };
         let title = rect(text_l, top, sx - px(3), bottom);
         let title_fg = if active { pal.text } else if hot { pal.text2 } else { pal.text3 };
         c.text(&title, group_title(tab), p.font, rgb(title_fg), false);
@@ -735,7 +854,7 @@ fn draw_groups(
         let selected = screens.iter().position(|s| s.active).unwrap_or(0);
         let first = (selected + 1).saturating_sub(visible as usize);
         for screen in screens.iter().skip(first).take(visible as usize) {
-            let w = if compact { screen_width / visible } else { c.text_width(&screen.label, p.font) + px(16) };
+            let w = if compact { screen_width / visible } else { screen_chip_width(c, px, p.font, &screen.short_number) };
             let r = rect(sx, top + px(2), sx + w - px(2), bottom - px(2));
             let key = Hot::Screen(tab.id, screen.index);
             let selected = screen.active && active;
@@ -761,22 +880,31 @@ fn draw_groups(
                 else if hover == Some(key) { pal.text }
                 else if active { pal.text2 }
                 else { pal.text3 };
-            let number;
-            let label = if compact { number = (screen.index + 1).to_string(); &number } else { &screen.label };
-            c.text(&r, label, p.font, rgb(fg), true);
+            draw_screen_chip_content(c, p, &r, screen.is_virtual, &screen.short_number, rgb(fg), 1.0);
             // A private screen may allow a separate window while in-place selection is locked.
             row.hits.push((key, r));
             row.keys.push((key, screen.display_id.clone()));
             sx += w;
         }
+        if let Some((target_off, _, is_virtual, short_number, alpha)) = screen_ghost
+            && offset == target_off
+        {
+            let gr = rect(screens_end, top + px(2), (end - px(2)).max(screens_end), bottom - px(2));
+            draw_ghost_screen_chip(c, p, &gr, is_virtual, short_number, alpha, light);
+        }
         if hosted { row.hits.push((Hot::Tab(tab.id), group)); }
     }
-    let x = bx + ghost.as_ref().map_or(0, |g| g.shift_px);
-    if let (Some(g), Some(anim)) = (&ghost, merge_anim) {
-        draw_ghost_pill(c, p, g, &anim.title, light);
+    let x = bx
+        + tab_ghost.as_ref().map_or(0, |(g, _)| g.shift_px)
+        + screen_ghost.map_or(0, |(_, extra_w, ..)| extra_w);
+    if let Some((g, title)) = &tab_ghost {
+        draw_ghost_pill(c, p, g, title, light);
     } else if let Some(index) = merge_anim
         .filter(|anim| anim.progress > 0.001)
-        .map(|anim| anim.insert_idx)
+        .and_then(|anim| match anim.kind {
+            MergePreviewKind::Tab { insert_idx, .. } => Some(insert_idx),
+            MergePreviewKind::Screen { .. } => None,
+        })
         .or_else(|| {
             drag.filter(|d| d.active && d.display_id.is_none() && !d.detached_zone)
                 .map(|d| d.drop_index)
@@ -850,8 +978,16 @@ pub(super) fn draw_tabbed_caption(
     let badge_w = stable_badge_width(c, &look.badge, f);
     let note_w = c.text_width(if w < px(850) { tr("键鼠已释放", "Input released") } else { released_note() }, f);
     let mut lay = layout(px, &IN_CAPTION, h, 0, badge_w, note_w, look);
-    let name = strip.is_none().then(window::name).unwrap_or_default();
-    let wanted = strip.map_or_else(|| c.text_width(&name, f) + px(20), |s| strip_width(c, px, f, s));
+    let detached_badge = strip.is_none().then(window::detached_caption_badge).flatten();
+    let name = (strip.is_none() && detached_badge.is_none()).then(window::name).unwrap_or_default();
+    let wanted = if let Some(s) = strip {
+        strip_width(c, px, f, s)
+    } else if let Some((base, _, num)) = &detached_badge {
+        let prefix = if base.is_empty() { String::new() } else { format!("{base} · ") };
+        c.text_width(&prefix, f) + px(13) + px(3) + c.text_width(num, f) + px(24)
+    } else {
+        c.text_width(&name, f) + px(20)
+    };
     let right = (w - cw * 3 - px(5)).max(0);
     // The toolbar is centred on the window (not the space left over after
     // the tabs). Move it just enough to clear the groups and a drag gap.
@@ -880,7 +1016,35 @@ pub(super) fn draw_tabbed_caption(
         row
     } else {
         if tabs_right > px(14) {
-            c.text(&rect(px(14), 0, tabs_right, h), &name, f, rgb(if active { pal.text } else { pal.text2 }), false);
+            let fg = rgb(if active { pal.text } else { pal.text2 });
+            if let Some((base, is_virtual, num)) = &detached_badge {
+                let mut x = px(14);
+                let icon_w = px(13);
+                let icon_gap = px(3);
+                let num_w = c.text_width(num, f);
+                let badge_w = icon_w + icon_gap + num_w;
+                if !base.is_empty() {
+                    let prefix = format!("{base} · ");
+                    let prefix_r = rect(x, 0, (tabs_right - badge_w).max(x), h);
+                    c.text(&prefix_r, &prefix, f, fg, false);
+                    x = (x + c.text_width(&prefix, f)).min(prefix_r.right);
+                }
+                if x + badge_w <= tabs_right {
+                    let num_r = rect(x + icon_w + icon_gap, 0, tabs_right, h);
+                    c.text(&num_r, num, f, rgb(pal.text2), false);
+                    paint_display_icon(
+                        c,
+                        x as f32 + icon_w as f32 / 2.0,
+                        h as f32 / 2.0,
+                        pf(13.0),
+                        *is_virtual,
+                        rgb(pal.text2),
+                        1.0,
+                    );
+                }
+            } else {
+                c.text(&rect(px(14), 0, tabs_right, h), &name, f, fg, false);
+            }
         }
         TabRow::default()
     };

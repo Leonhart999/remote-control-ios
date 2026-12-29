@@ -27,6 +27,8 @@ const MAX_RECORD: usize = 64 * 1024;
 pub(crate) enum ChildMsg {
     TryDock { display: String, x: f64, y: f64 },
     DockNow { display: String },
+    DockPreview { display: String, x: f64, y: f64 },
+    DockPreviewClear,
 }
 
 #[derive(Serialize, Deserialize)]

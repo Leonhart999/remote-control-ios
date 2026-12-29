@@ -1102,6 +1102,64 @@ pub(crate) fn select_tab_monitor(id: SessionId, index: usize, display_id: &str) 
     }
 }
 
+fn find_tab_owner(hwnd: HWND, mut pred: impl FnMut() -> bool) -> Option<ViewerWindowHandle> {
+    if is_shared_ui_thread() {
+        TAB_HOST.with_borrow(|host| {
+            let host = host.as_ref()?;
+            let group = host.workspace.group(*host.hwnd_to_window.get(&(hwnd.0 as isize))?)?;
+            group.tabs().iter().filter_map(|&sid| host.workspace.session(sid))
+                .map(|s| ViewerWindowHandle(s.clone())).find(|s| s.with(&mut pred))
+        })
+    } else {
+        pred().then(|| ViewerWindowHandle(super::current_instance()))
+    }
+}
+
+fn dock_owner_for(hwnd: HWND, child: &detached::DockChild) -> Option<ViewerWindowHandle> {
+    find_tab_owner(hwnd, || child.matches())
+}
+
+pub(super) fn has_tracked_child(hwnd: HWND, source: HWND, token: u64) -> bool {
+    find_tab_owner(hwnd, || detached::matches_tracked_child(source, hwnd, token)).is_some()
+}
+
+/// Shows an inline ghost screen chip inside the owning device capsule while a
+/// detached display window is dragged over the parent's caption.
+pub(super) fn preview_dock_at(hwnd: HWND, pt: POINT, child: detached::DockChild) {
+    if super::fullscreen() || super::boss_hidden() {
+        crate::toolbar::clear_dock_preview(false);
+        return;
+    }
+    let mut client = pt;
+    let mut bounds = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut bounds).is_err() || !ScreenToClient(hwnd, &mut client).as_bool() }
+        || !(0..bounds.right).contains(&client.x)
+        || !(0..crate::gdi::scale(hwnd)(crate::toolbar::CAPTION)).contains(&client.y)
+    {
+        crate::toolbar::clear_dock_preview(false);
+        return;
+    }
+    let Some(owner) = dock_owner_for(hwnd, &child) else {
+        crate::toolbar::clear_dock_preview(false);
+        return;
+    };
+    let sid = owner.session_id();
+    if !crate::toolbar::dock_caption_accepts(client, sid) {
+        crate::toolbar::clear_dock_preview(false);
+        return;
+    }
+    let Some((is_virtual, short_number)) = owner.with(|| super::displays::dock_chip_info(&child.display)) else {
+        crate::toolbar::clear_dock_preview(false);
+        return;
+    };
+    crate::toolbar::set_dock_screen_preview(
+        sid.unwrap_or(SessionId(0)),
+        child.display,
+        is_virtual,
+        short_number,
+    );
+}
+
 /// The destination HWND can host multiple sessions. Match the tracked child in
 /// this group only; focus changes must never redirect a proposal to another tab.
 pub(super) fn dock_at(hwnd: HWND, pt: POINT, child: detached::DockChild) {
@@ -1112,17 +1170,7 @@ pub(super) fn dock_at(hwnd: HWND, pt: POINT, child: detached::DockChild) {
         || !(0..bounds.right).contains(&client.x) || !(0..crate::gdi::scale(hwnd)(crate::toolbar::CAPTION)).contains(&client.y) {
         return;
     }
-    let owner = if is_shared_ui_thread() {
-        TAB_HOST.with_borrow(|host| {
-            let host = host.as_ref()?;
-            let group = host.workspace.group(*host.hwnd_to_window.get(&(hwnd.0 as isize))?)?;
-            group.tabs().iter().filter_map(|&sid| host.workspace.session(sid))
-                .map(|s| ViewerWindowHandle(s.clone())).find(|s| s.with(|| child.matches()))
-        })
-    } else {
-        child.matches().then(|| ViewerWindowHandle(super::current_instance()))
-    };
-    let Some(owner) = owner else { return };
+    let Some(owner) = dock_owner_for(hwnd, &child) else { return };
     let sid = owner.session_id();
     if !crate::toolbar::dock_caption_accepts(client, sid)
         || !owner.with(|| super::displays::can_dock_display(&child.display)) { return; }

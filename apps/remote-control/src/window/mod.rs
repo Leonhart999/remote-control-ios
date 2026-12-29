@@ -63,7 +63,10 @@ pub use cursor_state::{
     HostCursorOverlay, host_cursor_overlay, remote_cursor, set_cursor_dump, set_cursor_wake, set_host_cursor,
     take_host_cursor_dirty, viewer_cursor_target_size, wake_present,
 };
-pub(crate) use detached::{START_GRACE, cancel_child_dock, detached_display_ids, owned_display_window, propose_display_dock, track_detached_with_token};
+pub(crate) use detached::{
+    START_GRACE, cancel_child_dock, clear_display_dock_preview, detached_display_ids,
+    owned_display_window, preview_display_dock, propose_display_dock, track_detached_with_token,
+};
 #[cfg(test)]
 pub use detached::track_detached;
 pub use detached::{
@@ -455,6 +458,20 @@ pub fn name() -> String {
         return if base.is_empty() { disp } else { format!("{base} · {disp}") };
     }
     base
+}
+
+/// Detached child window caption parts `(base_title, is_virtual, short_number)` when not in game-mouse mode.
+pub(crate) fn detached_caption_badge() -> Option<(String, bool, String)> {
+    if !detached() || game_mouse::active() {
+        return None;
+    }
+    let (is_virtual, num) = displays::active_display_badge()?;
+    let base = current_instance()
+        .state
+        .get()
+        .map(|s| s.title.lock().unwrap().clone())
+        .unwrap_or_default();
+    Some((base, is_virtual, num))
 }
 
 /// Sets the title, with the capture state in front.

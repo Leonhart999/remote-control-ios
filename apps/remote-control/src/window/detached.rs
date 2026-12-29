@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
@@ -285,6 +286,17 @@ fn watch_child(win: &Arc<super::WindowInstance>, child: &std::process::Child) ->
         if let Some(win) = owner.upgrade() {
             super::ViewerWindowHandle(win).with(|| {
                 let _ = live_children();
+                let owner = this_window();
+                if owner != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(owner as _)),
+                            crate::toolbar::WM_APP_TAB_PREVIEW,
+                            WPARAM(usize::MAX),
+                            LPARAM(0),
+                        );
+                    }
+                }
                 refresh_parent_ui();
             });
         }
@@ -402,21 +414,86 @@ pub(crate) fn cancel_child_dock() {
     super::current_instance().detached.dock_ticket.store(0, Ordering::Release);
 }
 
-pub(crate) fn propose_display_dock(source: HWND, pt: POINT) {
-    let Some(display) = pinned_display() else { return };
-    let Some(parent_pid) = std::env::var("RC_DOCK_PARENT_PID").ok().and_then(|s| s.parse::<u32>().ok()) else { return };
-    let Some(token) = std::env::var("RC_DOCK_TOKEN").ok().and_then(|s| s.parse::<u64>().ok()) else { return };
-    let Some(target) = drop_window(source, pt) else { return };
-    if token == 0 || window_pid(target) != parent_pid || !is_session_window(target) { return; }
-    let msg = crate::popout_link::ChildMsg::TryDock { display, x: pt.x.into(), y: pt.y.into() };
-    let ticket = super::current_instance().detached.arm_dock();
+fn dock_env() -> Option<(u32, u64)> {
+    let parent_pid = std::env::var("RC_DOCK_PARENT_PID").ok()?.parse::<u32>().ok()?;
+    let token = std::env::var("RC_DOCK_TOKEN").ok()?.parse::<u64>().ok()?;
+    (token != 0).then_some((parent_pid, token))
+}
+
+fn send_dock_copydata(source: HWND, target: HWND, token: u64, ticket: usize, msg: &crate::popout_link::ChildMsg, timeout_ms: u32) {
     let Ok(bytes) = serde_json::to_vec(&(token, ticket, msg)) else { return };
     if bytes.len() > MAX_DOCK_BYTES { return; }
     let packet = COPYDATASTRUCT { dwData: DOCK_COPYDATA, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as _ };
     unsafe {
-        SendMessageTimeoutW(target, WM_COPYDATA, WPARAM(source.0 as _), LPARAM(&packet as *const _ as _),
-            SMTO_ABORTIFHUNG, 300, None);
+        let _ = SendMessageTimeoutW(target, WM_COPYDATA, WPARAM(source.0 as _), LPARAM(&packet as *const _ as _),
+            SMTO_ABORTIFHUNG, timeout_ms, None);
     }
+}
+
+thread_local! {
+    static LAST_DOCK_PREVIEW: RefCell<Option<(HWND, POINT, Instant)>> = const { RefCell::new(None) };
+}
+
+fn in_caption_band(target: HWND, pt: POINT) -> bool {
+    let mut client = pt;
+    let mut bounds = RECT::default();
+    if unsafe { GetClientRect(target, &mut bounds).is_err() || !ScreenToClient(target, &mut client).as_bool() } {
+        return false;
+    }
+    let cap_h = crate::gdi::scale(target)(crate::toolbar::CAPTION);
+    (0..bounds.right).contains(&client.x) && (0..cap_h).contains(&client.y)
+}
+
+pub(crate) fn preview_display_dock(source: HWND, pt: POINT) {
+    let Some(display) = pinned_display() else { return };
+    let Some((parent_pid, token)) = dock_env() else { return };
+    let prev = LAST_DOCK_PREVIEW.with(|c| *c.borrow());
+    let candidate = drop_window(source, pt)
+        .filter(|&target| window_pid(target) == parent_pid && is_session_window(target))
+        .filter(|&target| in_caption_band(target, pt));
+    let Some(target) = candidate else {
+        clear_display_dock_preview(source, true);
+        return;
+    };
+    let now = Instant::now();
+    if let Some((old_target, old_pt, old_at)) = prev {
+        if old_target == target
+            && now.saturating_duration_since(old_at) < Duration::from_millis(24)
+            && (pt.x - old_pt.x).abs() < 4
+            && (pt.y - old_pt.y).abs() < 4
+        {
+            return;
+        }
+        if old_target != target {
+            send_dock_copydata(source, old_target, token, 0, &crate::popout_link::ChildMsg::DockPreviewClear, 60);
+        }
+    }
+    let msg = crate::popout_link::ChildMsg::DockPreview { display, x: pt.x.into(), y: pt.y.into() };
+    send_dock_copydata(source, target, token, 0, &msg, 60);
+    LAST_DOCK_PREVIEW.with(|c| *c.borrow_mut() = Some((target, pt, now)));
+}
+
+pub(crate) fn clear_display_dock_preview(source: HWND, send_clear: bool) {
+    let prev = LAST_DOCK_PREVIEW.with(|c| c.borrow_mut().take());
+    if send_clear && let Some((target, _, _)) = prev && let Some((_, token)) = dock_env() {
+        send_dock_copydata(source, target, token, 0, &crate::popout_link::ChildMsg::DockPreviewClear, 60);
+    }
+}
+
+pub(crate) fn propose_display_dock(source: HWND, pt: POINT) {
+    let prev = LAST_DOCK_PREVIEW.with(|c| c.borrow_mut().take());
+    let Some((parent_pid, token)) = dock_env() else { return };
+    let target = pinned_display().and_then(|display| {
+        let target = drop_window(source, pt)?;
+        (window_pid(target) == parent_pid && is_session_window(target)).then_some((display, target))
+    });
+    if let Some((old_target, _, _)) = prev && target.as_ref().is_none_or(|(_, t)| *t != old_target) {
+        send_dock_copydata(source, old_target, token, 0, &crate::popout_link::ChildMsg::DockPreviewClear, 60);
+    }
+    let Some((display, target)) = target else { return };
+    let msg = crate::popout_link::ChildMsg::TryDock { display, x: pt.x.into(), y: pt.y.into() };
+    let ticket = super::current_instance().detached.arm_dock();
+    send_dock_copydata(source, target, token, ticket, &msg, 300);
 }
 
 pub(super) struct DockChild {
@@ -429,6 +506,15 @@ pub(super) struct DockChild {
     pub(super) since: Instant,
 }
 
+fn with_tracked_child(source: HWND, owner: isize, pid: u32, token: u64, action: impl FnOnce(&Detached) -> bool) -> bool {
+    let win = super::current_instance();
+    owner == this_window() && !is_closed() && !*win.closing.borrow()
+        && token != 0 && pid != 0 && window_pid(source) == pid && is_same_session_group(source)
+        && win.detached.children.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
+            .find(|d| d.child.id() == pid && d.dock_token == token)
+            .is_some_and(|d| matches!(d.child.try_wait(), Ok(None)) && action(d))
+}
+
 impl DockChild {
     pub(super) fn matches(&self) -> bool { self.with_child(|_| true) }
 
@@ -438,16 +524,16 @@ impl DockChild {
     }
 
     fn with_child(&self, action: impl FnOnce(&Detached) -> bool) -> bool {
-        let win = super::current_instance();
         let hwnd = HWND(self.hwnd as _);
         let Some(key) = display_prop(&self.display) else { return false };
-        self.owner == this_window() && !is_closed() && !*win.closing.borrow()
-            && self.token != 0 && self.pid != 0 && window_pid(hwnd) == self.pid && is_same_session_group(hwnd)
-            && !unsafe { GetPropW(hwnd, &key) }.is_invalid()
-            && win.detached.children.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
-                .find(|d| d.child.id() == self.pid && d.dock_token == self.token)
-                .is_some_and(|d| matches!(d.child.try_wait(), Ok(None)) && action(d))
+        with_tracked_child(hwnd, self.owner, self.pid, self.token, |d| {
+            !unsafe { GetPropW(hwnd, &key) }.is_invalid() && action(d)
+        })
     }
+}
+
+pub(super) fn matches_tracked_child(source: HWND, owner: HWND, token: u64) -> bool {
+    with_tracked_child(source, owner.0 as isize, window_pid(source), token, |_| true)
 }
 
 /// Windows marshals WM_COPYDATA for the lifetime of this synchronous message.
@@ -458,17 +544,42 @@ pub(super) unsafe fn receive_dock(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
     }
     let bytes = unsafe { std::slice::from_raw_parts(packet.lpData as *const u8, packet.cbData as usize) };
     use crate::popout_link::ChildMsg;
-    let Ok((token, ticket, ChildMsg::TryDock { display, x, y })) = serde_json::from_slice::<(u64, usize, ChildMsg)>(bytes) else { return false };
+    let Ok((token, ticket, msg)) = serde_json::from_slice::<(u64, usize, ChildMsg)>(bytes) else { return false };
     let source = HWND(wp.0 as _);
-    let pt = POINT { x: x as i32, y: y as i32 };
-    if f64::from(pt.x) != x || f64::from(pt.y) != y { return false; }
-    let child = DockChild { hwnd: wp.0 as _, owner: hwnd.0 as _, pid: window_pid(source), token, ticket, display, since: Instant::now() };
-    // Finish reading the sender's data before tab selection or foreground changes can reenter either UI.
-    unsafe { let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1)); }
-    if drop_window(source, pt) == Some(hwnd) {
-        super::tab_host::dock_at(hwnd, pt, child);
+    match msg {
+        ChildMsg::TryDock { display, x, y } => {
+            let pt = POINT { x: x as i32, y: y as i32 };
+            if f64::from(pt.x) != x || f64::from(pt.y) != y { return false; }
+            let child = DockChild { hwnd: wp.0 as _, owner: hwnd.0 as _, pid: window_pid(source), token, ticket, display, since: Instant::now() };
+            // Finish reading the sender's data before tab selection or foreground changes can reenter either UI.
+            unsafe { let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1)); }
+            crate::toolbar::clear_dock_preview(true);
+            if drop_window(source, pt) == Some(hwnd) {
+                super::tab_host::dock_at(hwnd, pt, child);
+            }
+            true
+        }
+        ChildMsg::DockPreview { display, x, y } => {
+            let pt = POINT { x: x as i32, y: y as i32 };
+            if f64::from(pt.x) != x || f64::from(pt.y) != y { return false; }
+            let child = DockChild { hwnd: wp.0 as _, owner: hwnd.0 as _, pid: window_pid(source), token, ticket: 0, display, since: Instant::now() };
+            unsafe { let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1)); }
+            if drop_window(source, pt) == Some(hwnd) {
+                super::tab_host::preview_dock_at(hwnd, pt, child);
+            } else {
+                crate::toolbar::clear_dock_preview(false);
+            }
+            true
+        }
+        ChildMsg::DockPreviewClear => {
+            unsafe { let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1)); }
+            if super::tab_host::has_tracked_child(hwnd, source, token) {
+                crate::toolbar::clear_dock_preview(false);
+            }
+            true
+        }
+        ChildMsg::DockNow { .. } => false,
     }
-    true
 }
 
 /// A native, nonmodal waiting window on the existing pop-out worker. The main
@@ -1108,7 +1219,10 @@ mod tests {
             };
             let pair = ["main", "launch-id"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
             window::set_monitors(0, &pair);
-            assert!(window::displays::tab_monitor_labels().is_empty());
+            assert_eq!(
+                window::displays::tab_monitor_labels().iter().map(|c| c.index).collect::<Vec<_>>(),
+                [0]
+            );
             assert!(!window::displays::tab_screen_available(0, "main"));
             assert!(!window::displays::tab_screen_available(1, "launch-id"));
             window::set_monitors(0, &list);

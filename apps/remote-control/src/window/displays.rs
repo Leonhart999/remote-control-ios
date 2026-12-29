@@ -338,6 +338,14 @@ pub(super) fn can_dock_display(display: &str) -> bool {
     dock_row(roster.0, &roster.1, display).is_some()
 }
 
+pub(super) fn dock_chip_info(display: &str) -> Option<(bool, String)> {
+    let win = super::current_instance();
+    let roster = win.displays.roster.monitors.lock().unwrap();
+    let row = dock_row(roster.0, &roster.1, display)?;
+    let m = roster.1.get(row)?;
+    Some((m.is_virtual, viewer_menu::display_number(&roster.1, row).to_string()))
+}
+
 pub(super) fn dock_display(child: DockChild) {
     let win = super::current_instance();
     game_mouse::request_stop();
@@ -446,11 +454,10 @@ pub fn set_stream(size: (u32, u32)) {
 
 fn display_label(list: &[MonitorDesc], index: usize) -> Option<String> {
     let cur = list.get(index)?;
+    let n = viewer_menu::display_number(list, index);
     if cur.is_virtual {
-        let n = list[..=index].iter().filter(|d| d.is_virtual).count();
         Some(if crate::i18n::is_en() { format!("Virtual {n}") } else { format!("虚拟屏 {n}") })
     } else {
-        let n = list[..=index].iter().filter(|d| !d.is_virtual).count();
         Some(if cur.primary {
             if crate::i18n::is_en() { format!("Primary {n}") } else { format!("主屏 {n}") }
         } else if crate::i18n::is_en() {
@@ -465,6 +472,13 @@ pub(super) fn active_display_label() -> Option<String> {
     let win = crate::window::current_instance();
     let m = win.displays.roster.monitors.lock().unwrap();
     display_label(&m.1, m.0)
+}
+
+pub(super) fn active_display_badge() -> Option<(bool, String)> {
+    let win = crate::window::current_instance();
+    let m = win.displays.roster.monitors.lock().unwrap();
+    let cur = m.1.get(m.0)?;
+    Some((cur.is_virtual, viewer_menu::display_number(&m.1, m.0).to_string()))
 }
 
 #[cfg(test)]

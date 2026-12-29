@@ -411,6 +411,7 @@ pub(crate) fn on_child_dock_msg(owner: &DockOwner, child_pid: u32, ticket: u64, 
     let (display, point) = match msg {
         ChildMsg::TryDock { display, x, y } => (display, Some((x, y))),
         ChildMsg::DockNow { display } => (display, None),
+        ChildMsg::DockPreview { .. } | ChildMsg::DockPreviewClear => return,
     };
     let dock = PendingDock { ticket, display, at: Instant::now(),
         child: Some((child_pid, Arc::downgrade(&child.pipe))) };
@@ -4272,7 +4273,7 @@ mod tests {
             select_tab_display(SessionId(0), chips[1].index, &chips[1].display_id);
             assert_eq!(crate::quality::displays::effective_monitor(0, &list), 2);
             set_monitors(0, &list[..2]);
-            assert!(session_tabs()[0].chips.is_empty());
+            assert_eq!(session_tabs()[0].chips.iter().map(|c| c.index).collect::<Vec<_>>(), [0]);
             assert!(!tab_display_available(0, "A"));
         });
         with_instance(other, || assert_eq!(session_tabs()[0].chips.len(), 3));
