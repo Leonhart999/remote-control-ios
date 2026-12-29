@@ -58,6 +58,14 @@ impl std::fmt::Display for RollbackFailed {
 pub(super) struct PhysicalSnapshot {
     pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     pub(super) modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    primary_dpi: Option<u16>,
+}
+
+#[derive(Clone)]
+pub(super) struct PrivacyDpi {
+    display_id: String,
+    percent: u16,
+    restore: Option<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -65,9 +73,19 @@ pub(super) struct DesiredTopology {
     pub(super) physical_privacy: bool,
     pub(super) virtuals: Vec<VirtualSpec>,
     pub(super) physical_snapshot: Option<PhysicalSnapshot>,
+    pub(super) privacy_dpi: Option<PrivacyDpi>,
 }
 
 impl DesiredTopology {
+    fn effective_dpi(&self, spec: &VirtualSpec) -> u16 {
+        let normal = spec.mode.dpi_percent;
+        match self.privacy_dpi.as_ref().filter(|d| d.display_id == spec.id) {
+            Some(d) if self.physical_privacy => d.percent,
+            Some(d) if normal == 0 => d.restore.unwrap_or(0),
+            _ => normal,
+        }
+    }
+
     pub(super) fn is_protected(&self, id: &str) -> bool {
         self.physical_privacy
             && self.virtuals.len() == 1
@@ -599,12 +617,11 @@ impl VirtualDisplayManager {
             let _ = live;
             (spec.slot, spec.kind)
         };
-        let current = path.dpi().context("Windows scaling unavailable")?.0;
-        if percent != 0 {
-            path.apply_dpi(percent, current, None)?;
-        }
-        let applied = if percent == 0 { current } else { percent };
+        let applied = self.inner.hw.set_virtual_scale(path, percent)?;
         let mut st = self.inner.state.lock().unwrap();
+        if st.desired.privacy_dpi.as_ref().is_some_and(|d| d.display_id == id) {
+            st.desired.privacy_dpi = None;
+        }
         if let Some(spec) = st.desired.virtuals.iter_mut().find(|v| v.id == id) {
             spec.mode.dpi_percent = applied;
         }
@@ -658,6 +675,7 @@ impl VirtualDisplayManager {
                 p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && !is_headless_placeholder_path(p)
             }).collect(),
             modes: initial_modes,
+            primary_dpi: None,
         });
         // ALL_PATHS includes inactive source alternatives for an active target.
         // Only targets that were available but had no active path were disabled.
@@ -770,20 +788,39 @@ impl VirtualDisplayManager {
         // Step 2: Converge CCD topology.
         let deadline = Instant::now() + Duration::from_millis(2500);
         let mut privacy_ccd_applied = false;
+        let entering = next.physical_privacy && !prev_desired.physical_privacy;
+        let mut undo_dpi = None;
         let ccd_res = if next.physical_privacy {
-            let needs_activate = !desired_keys.is_empty()
-                && match hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
-                    Ok((active, _)) => desired_keys
-                        .iter()
-                        .any(|&dk| !active.iter().any(|p| same_logical_target(p, dk))),
-                    Err(_) => true,
-                };
-            let activate_res = if needs_activate {
-                self.apply_normal_ccd(&desired_keys, &[], None, deadline, false).map(|_| ())
-            } else {
-                Ok(())
-            };
-            activate_res.and_then(|()| {
+            // A secondary must own its source before any mode/DPI write. On entry,
+            // also preserve the physical origin if PnP already promoted the new target.
+            let needs_activate = entering || !hw.query_config(QDC_ONLY_ACTIVE_PATHS)
+                .is_ok_and(|(active, _)| desired_keys.iter().all(|&k| active.iter().any(|p| same_logical_target(p, k))));
+            let activate = if needs_activate {
+                let snapshot = next.physical_snapshot.as_ref().filter(|_| entering);
+                self.apply_normal_ccd(&desired_keys, &[], snapshot, deadline, false).map(|_| ())
+            } else { Ok(()) };
+            activate.and_then(|()| {
+                if entering && let Some(snapshot) = &next.physical_snapshot {
+                    let primary = next.virtuals.first().context("未指定隔离目标")?;
+                    let key = desired_keys[0];
+                    let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+                    let path = independent_path(&active, key).context("接管主屏的虚拟屏没有独立显示源")?;
+                    if let Some(percent) = snapshot.primary_dpi {
+                        let existing = !added_in_call.iter().any(|(_, k)| same_logical_key(*k, key));
+                        let restore = if existing {
+                            Some(hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id)
+                                .context("无法读取存量虚拟屏的原始缩放")?)
+                        } else { None };
+                        undo_dpi = restore.filter(|&old| old != percent).map(|old| (key, old));
+                        next.privacy_dpi = Some(PrivacyDpi { display_id: primary.id.clone(), percent, restore });
+                    }
+                    let percent = next.effective_dpi(primary);
+                    let entry = working_live.get_mut(&primary.id).unwrap();
+                    self.calibrate_virtual(primary, path, entry, percent, false)?;
+                    if let Some(d) = &mut next.privacy_dpi {
+                        d.percent = entry.observed.dpi_percent;
+                    }
+                }
                 self.apply_privacy_ccd(
                     &desired_keys,
                     Duration::from_millis(6000),
@@ -801,7 +838,10 @@ impl VirtualDisplayManager {
             Ok(())
         };
 
-        if let Err(e) = ccd_res {
+        if let Err(mut e) = ccd_res {
+            if let Some((key, old)) = undo_dpi && self.calibrate_dpi(key, old).ok() != Some(old) {
+                e = e.context(RollbackFailed("未能恢复存量虚拟屏的原始缩放".into()));
+            }
             let e = if did_add {
                 rollback(e, &added_in_call)
             } else {
@@ -911,7 +951,7 @@ impl VirtualDisplayManager {
 
         // Step 4: Full-fleet idempotent mode & DPI calibration for all active managed virtual displays.
         if let Err(e) = self.calibrate_layout(
-            &next, &mut working_live, &desired_keys, &removed_keys, physical.as_ref(),
+            &mut next, &mut working_live, &desired_keys, &removed_keys, physical.as_ref(),
         ) {
             if removed_specs.is_empty() {
                 return Err(rollback(e, &added_in_call));
@@ -939,6 +979,14 @@ impl VirtualDisplayManager {
             {
                 log!("vdisplay: post-calibrate physical privacy re-isolation failed: {e:#}");
             }
+        }
+
+        // Do not lend a removed target's scale to a future reuse of its GUID.
+        // A surviving target keeps its restore value until readback confirms it.
+        if next.privacy_dpi.as_ref().is_some_and(|d| !next.virtuals.iter().any(|v| v.id == d.display_id)) {
+            next.privacy_dpi = None;
+        } else if !next.physical_privacy && next.privacy_dpi.is_some() {
+            exit_restore_err = Some(anyhow!("物理屏已恢复，但未能确认虚拟屏的原始缩放"));
         }
 
         // Step 5: Commit state.
@@ -1077,13 +1125,11 @@ impl VirtualDisplayManager {
                 }) {
                     if p.targetInfo.id != key.target_id {
                         p.targetInfo.id = key.target_id;
-                        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                         p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    } else {
-                        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                        uses_modes = true;
                     }
+                    // A target-ID alias does not invalidate the calibrated source mode.
+                    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                    uses_modes = true;
                     plan.push(p);
                 } else {
                     pending.push(key);
@@ -1347,6 +1393,10 @@ impl VirtualDisplayManager {
             }
 
             if !missing && !plan.is_empty() {
+                // Returning the physical primary to (0,0) displaces its virtual stand-in.
+                if snap_expected {
+                    place_extended_sources(&plan, &mut modes, desired_keys);
+                }
                 let rc = apply_ccd_plan(hw, &mut plan, &mut modes, uses_modes);
                 if rc == ERROR_SUCCESS.0 as i32 {
                     return Ok(());
@@ -1368,7 +1418,7 @@ impl VirtualDisplayManager {
 
     fn calibrate_layout(
         &self,
-        desired: &DesiredTopology,
+        desired: &mut DesiredTopology,
         live: &mut HashMap<String, LiveDisplay>,
         keys: &[TargetKey],
         removed: &[TargetKey],
@@ -1387,7 +1437,7 @@ impl VirtualDisplayManager {
 
     fn calibrate_all_virtuals(
         &self,
-        desired: &DesiredTopology,
+        desired: &mut DesiredTopology,
         live: &mut HashMap<String, LiveDisplay>,
     ) {
         if desired.virtuals.is_empty() {
@@ -1409,36 +1459,66 @@ impl VirtualDisplayManager {
             let Some(path) = independent_path(&active, key) else {
                 continue;
             };
-            entry.adapter_luid = path.targetInfo.adapterId;
-            if (path.targetInfo.id & 0xFF00_0000) == 0 {
-                entry.target_id = path.targetInfo.id;
-            }
-            if let Some(name) = hw.source_device_name(path).filter(|n| !n.is_empty()) {
-                entry.device_name = name;
-                if let Err(e) = hw.apply_mode(
-                    &entry.device_name,
-                    spec.mode.width as u32,
-                    spec.mode.height as u32,
-                    spec.mode.hz as u32,
-                    spec.kind == DisplayKind::Persistent && !desired.physical_privacy,
-                ) {
-                    log!("vdisplay: calibrate mode for {} failed: {e:#}", spec.id);
+            let percent = desired.effective_dpi(spec);
+            let persist = spec.kind == DisplayKind::Persistent && !desired.physical_privacy;
+            match self.calibrate_virtual(spec, path, entry, percent, persist) {
+                Ok(()) => {
+                    if let Some(d) = desired.privacy_dpi.as_mut().filter(|d| d.display_id == spec.id) {
+                        if desired.physical_privacy {
+                            d.percent = entry.observed.dpi_percent;
+                        } else if spec.mode.dpi_percent > 0 || d.restore.is_none_or(|old| old == entry.observed.dpi_percent) {
+                            desired.privacy_dpi = None;
+                        }
+                    }
                 }
-                if let Some(mode) = hw.query_mode(&entry.device_name) {
-                    entry.observed.width = mode.width as u16;
-                    entry.observed.height = mode.height as u16;
-                    entry.observed.hz = crate::monitors::normalize_refresh_hz(mode.hz);
-                }
+                Err(e) => log!("vdisplay: calibrate {} failed: {e:#}", spec.id),
             }
-            if spec.mode.dpi_percent > 0 {
-                let want = snap_dpi(spec.mode.dpi_percent);
-                if hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id) != Some(want) {
-                    let _ = hw.apply_dpi(path.sourceInfo.adapterId, path.sourceInfo.id, want);
-                }
-            }
-            entry.observed.dpi_percent =
-                hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id).unwrap_or(0);
         }
+    }
+
+    fn calibrate_virtual(
+        &self, spec: &VirtualSpec, path: &DISPLAYCONFIG_PATH_INFO, entry: &mut LiveDisplay,
+        percent: u16, persist: bool,
+    ) -> Result<()> {
+        let hw = &*self.inner.hw;
+        entry.adapter_luid = path.targetInfo.adapterId;
+        if path.targetInfo.id & 0xFF00_0000 == 0 {
+            entry.target_id = path.targetInfo.id;
+        }
+        let mode = hw.source_device_name(path).filter(|n| !n.is_empty())
+            .context("虚拟屏显示源名称不可用").and_then(|name| {
+                entry.device_name = name;
+                let s = spec.mode;
+                let result = hw.apply_mode(&entry.device_name, s.width.into(), s.height.into(), s.hz.into(), persist);
+                if let Some(m) = hw.query_mode(&entry.device_name) {
+                    entry.observed.width = m.width as u16;
+                    entry.observed.height = m.height as u16;
+                    entry.observed.hz = crate::monitors::normalize_refresh_hz(m.hz);
+                }
+                result
+            });
+        entry.observed.dpi_percent = self.calibrate_dpi(TargetKey::from_parts(entry.adapter_luid, entry.target_id), percent)?;
+        mode
+    }
+
+    fn calibrate_dpi(&self, key: TargetKey, percent: u16) -> Result<u16> {
+        let hw = &*self.inner.hw;
+        // GDI can change the topology. Resolve the independent source after the mode change.
+        let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+        let s = &independent_path(&active, key).context("虚拟屏没有独立显示源")?.sourceInfo;
+        let current = hw.query_dpi(s.adapterId, s.id);
+        let want = snap_dpi(percent);
+        if percent == 0 || current == Some(want) {
+            return Ok(current.unwrap_or(0));
+        }
+        // Only accept a different readback at the actual system limit.
+        let applied = hw.apply_dpi(s.adapterId, s.id, want);
+        if applied != ccd::DpiApply::Failed && let Some((n, min, max)) = hw.dpi_info(s.adapterId, s.id)
+            && n == want.clamp(min, max)
+        {
+            return Ok(n);
+        }
+        bail!("未能确认虚拟屏缩放 {want}%")
     }
 
     fn capture_physical_snapshot(&self, managed_keys: &[TargetKey]) -> Option<PhysicalSnapshot> {
@@ -1447,7 +1527,10 @@ impl VirtualDisplayManager {
             .into_iter()
             .filter(|p| is_physical_output_path_keys(p, managed_keys))
             .collect();
-        (!phys.is_empty()).then_some(PhysicalSnapshot { paths: phys, modes })
+        let primary_dpi = phys.iter().find(|p| matches!(ccd::source_rect(p, &modes), Some((0, 0, _, _))))
+            .and_then(|p| self.inner.hw.query_dpi(p.sourceInfo.adapterId, p.sourceInfo.id))
+            .filter(|&dpi| dpi > 0);
+        (!phys.is_empty()).then_some(PhysicalSnapshot { paths: phys, modes, primary_dpi })
     }
 
     pub fn set_physical_privacy(
@@ -1572,6 +1655,7 @@ impl VirtualDisplayManager {
             if !next.physical_privacy
                 && !next.virtuals.iter().any(|v| v.slot == 0)
                 && next.physical_snapshot.is_none()
+                && next.privacy_dpi.is_none()
             {
                 return Ok(None);
             }
@@ -2141,7 +2225,7 @@ impl VirtualDisplayManager {
         let Ok(_op) = self.inner.op_lock.try_lock() else {
             return false;
         };
-        let (desired, mut working_live) = {
+        let (mut desired, mut working_live) = {
             let st = self.inner.state.lock().unwrap();
             if st.desired.virtuals.is_empty() || st.live.is_empty() {
                 return false;
@@ -2173,8 +2257,9 @@ impl VirtualDisplayManager {
                 drifted = true;
                 break;
             }
-            if spec.mode.dpi_percent > 0 {
-                let want = snap_dpi(spec.mode.dpi_percent);
+            let percent = desired.effective_dpi(spec);
+            if percent > 0 {
+                let want = snap_dpi(percent);
                 if hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id) != Some(want) {
                     drifted = true;
                     break;
@@ -2190,12 +2275,16 @@ impl VirtualDisplayManager {
             .filter(|&k| independent_path(&active, k).is_some())
             .collect();
         let physical = if desired.physical_privacy { None } else { self.capture_physical_snapshot(&keys) };
-        if let Err(e) = self.calibrate_layout(&desired, &mut working_live, &keys, &[], physical.as_ref()) {
+        if let Err(e) = self.calibrate_layout(&mut desired, &mut working_live, &keys, &[], physical.as_ref()) {
             log!("vdisplay: recalibrating the active desktop failed: {e:#}");
             self.resync_from_hw_locked();
             return false;
         }
-        self.inner.state.lock().unwrap().live = working_live;
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.live = working_live;
+            st.desired.privacy_dpi = desired.privacy_dpi;
+        }
         drop(_op);
         self.notify();
         true
@@ -2358,6 +2447,7 @@ impl VirtualDisplayManager {
             let mut st = self.inner.state.lock().unwrap();
             st.desired.physical_privacy = false;
             st.desired.physical_snapshot = None;
+            st.desired.privacy_dpi = None;
             st.live.clear();
             std::mem::take(&mut st.desired.virtuals)
                 .into_iter()
@@ -2405,6 +2495,7 @@ impl VirtualDisplayManager {
             let mut st = self.inner.state.lock().unwrap();
             st.desired.physical_privacy = false;
             st.desired.physical_snapshot = None;
+            st.desired.privacy_dpi = None;
             if keep_persistent {
                 let (rm, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.desired.virtuals)
                     .into_iter()

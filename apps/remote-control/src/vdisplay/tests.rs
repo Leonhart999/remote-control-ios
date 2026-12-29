@@ -93,6 +93,7 @@ fn test_manager(displays: Vec<VirtualDisplayInfo>) -> VirtualDisplayManager {
                     physical_privacy: false,
                     virtuals,
                     physical_snapshot: None,
+                    privacy_dpi: None,
                 },
                 live,
                 pending_target: None,
@@ -309,16 +310,15 @@ fn desired_spec_matches_when_windows_downgrades_hz() {
 
 #[test]
 fn close_by_slot_does_not_deadlock_before_reentering_close_by_id() {
-    let luid = LUID { LowPart: 4, HighPart: 0 };
-    let info = make_info(1, "slot-1", DisplayKind::Temporary, DisplaySource::Local, luid, 11, 1920, 1080, 60, 100);
-    let mgr = test_manager(vec![info]);
+    let (mgr, dir) = property_tests::make_fake_manager(property_tests::FakeHw::new_with_physicals(false), "close_by_slot");
+    let info = mgr.add_persistent(1920, 1080, 60).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         // Without dropping the state lock before close_by_id_if_present, this hangs forever.
-        let res = mgr.close_by_slot(1);
-        let _ = tx.send(res.is_ok() || res.is_err());
+        let _ = tx.send(mgr.close_by_slot(info.slot).is_ok_and(|d| d.id == info.id));
     });
     assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(), "close_by_slot deadlocked");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 mod property_tests {
@@ -381,6 +381,7 @@ mod property_tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PrimaryFault {
         MovedOnAdd,
+        ClonedOnMode,
         LostAfterCalibration,
         AfterCleanRead,
         ResetModeOnRepair,
@@ -432,9 +433,12 @@ mod property_tests {
         sudo_remove_calls: Vec<GUID>,
         /// Record base target IDs in each SetDisplayConfig plan.
         sdc_target_plans: Vec<Vec<u32>>,
+        handoff: Option<(bool, DisplayModeInfo, u16)>,
+        primary_scales: Vec<u16>,
+        max_virtual_dpi: u16,
     }
 
-    struct FakeHw {
+    pub(super) struct FakeHw {
         st: Mutex<FakeHwState>,
         elevated: AtomicBool,
         wddm3_next: AtomicBool,
@@ -443,7 +447,7 @@ mod property_tests {
     }
 
     impl FakeHw {
-        fn new_with_physicals(clone_group: bool) -> Arc<Self> {
+        pub(super) fn new_with_physicals(clone_group: bool) -> Arc<Self> {
             let mut targets = vec![FakeTarget {
                 luid: PHYS_LUID,
                 base_target_id: 100,
@@ -512,6 +516,9 @@ mod property_tests {
                     saw_modes_none_with_forced_rc: false,
                     sudo_remove_calls: Vec::new(),
                     sdc_target_plans: Vec::new(),
+                    handoff: None,
+                    primary_scales: Vec::new(),
+                    max_virtual_dpi: u16::MAX,
                 }),
                 elevated: AtomicBool::new(true),
                 wddm3_next: AtomicBool::new(false),
@@ -735,6 +742,12 @@ mod property_tests {
             let leak_primary = st.fail_verify_privacy_after_apply;
             st.last_applied_modes_len = modes.map_or(0, |m| m.len());
             if let Some(paths) = paths {
+                if paths.iter().all(|p| crate::ccd::same_luid(p.targetInfo.adapterId, VIRT_LUID))
+                    && let Some(primary) = st.targets.iter().find(|t| !t.is_virtual && t.active && t.position == (0, 0))
+                    && let Some(v) = st.targets.iter().find(|t| t.is_virtual && t.source_id == paths[0].sourceInfo.id)
+                {
+                    st.handoff = Some((v.active && v.position != primary.position, v.mode, v.dpi));
+                }
                 st.sdc_target_plans
                     .push(paths.iter().map(|p| p.targetInfo.id & 0xFFFF).collect());
                 for t in &mut st.targets {
@@ -781,6 +794,8 @@ mod property_tests {
                     }
                 }
             }
+            let scales: Vec<_> = st.targets.iter().filter(|t| t.active && t.position == (0, 0)).map(|t| t.dpi).collect();
+            st.primary_scales.extend(scales);
             0
         }
         fn source_device_name(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
@@ -822,13 +837,19 @@ mod property_tests {
                 bail!("device {device_name} not active");
             };
             t.mode = DisplayModeInfo { width: w, height: h, hz };
-            if t.is_virtual && st.primary_fault == Some(PrimaryFault::LostAfterCalibration) {
+            let virtual_source = t.is_virtual.then_some((t.luid, t.source_id));
+            if let Some((adapter, id)) = virtual_source && st.primary_fault == Some(PrimaryFault::ClonedOnMode) {
+                st.targets[0].luid = adapter;
+                st.targets[0].source_id = id;
+                st.primary_fault = None;
+            }
+            if virtual_source.is_some() && st.primary_fault == Some(PrimaryFault::LostAfterCalibration) {
                 assert!(st.targets[0].active, "physical was already lost before calibration");
                 st.primary_fault = Some(PrimaryFault::AfterCleanRead);
             }
             Ok(())
         }
-        fn query_dpi(&self, adapter: LUID, source_id: u32) -> Option<u16> {
+        fn dpi_info(&self, adapter: LUID, source_id: u32) -> Option<(u16, u16, u16)> {
             let st = self.st.lock().unwrap();
             st.targets
                 .iter()
@@ -837,23 +858,34 @@ mod property_tests {
                         && crate::ccd::same_luid(t.luid, adapter)
                         && t.source_id == source_id
                 })
-                .map(|t| t.dpi)
+                .map(|t| (t.dpi, 100, if t.is_virtual { st.max_virtual_dpi } else { 500 }))
         }
         fn apply_dpi(&self, adapter: LUID, source_id: u32, percent: u16) -> DpiApply {
             let mut st = self.st.lock().unwrap();
+            let max = st.max_virtual_dpi;
             if let Some(t) = st.targets.iter_mut().find(|t| {
                 t.active && crate::ccd::same_luid(t.luid, adapter) && t.source_id == source_id
             }) {
-                t.dpi = percent;
+                assert!(t.is_virtual, "must not write physical source DPI");
+                let dpi = percent.min(max);
+                if t.dpi == dpi { return DpiApply::Unchanged; }
+                t.dpi = dpi;
+                if t.position == (0, 0) { st.primary_scales.push(dpi); }
                 DpiApply::Applied
             } else {
                 DpiApply::Failed
             }
         }
+        fn set_virtual_scale(&self, path: &ActivePath, percent: u16) -> Result<u16> {
+            if percent > 0 && self.apply_dpi(path.source_adapter_luid, path.source_id, percent) == DpiApply::Failed {
+                bail!("fake source unavailable");
+            }
+            self.query_dpi(path.source_adapter_luid, path.source_id).ok_or_else(|| anyhow::anyhow!("fake source unavailable"))
+        }
         fn sleep(&self, _d: Duration) {}
     }
 
-    fn make_fake_manager(hw: Arc<FakeHw>, name: &str) -> (VirtualDisplayManager, PathBuf) {
+    pub(super) fn make_fake_manager(hw: Arc<FakeHw>, name: &str) -> (VirtualDisplayManager, PathBuf) {
         let dir = std::env::temp_dir().join(format!("rc-vdisp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1720,6 +1752,168 @@ mod property_tests {
 
         mgr.shutdown(false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_dpi_calibrates_secondary_before_primary_handoff() {
+        let hw = FakeHw::new_with_physicals(false);
+        hw.st.lock().unwrap().targets[0].dpi = 150;
+        let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_handoff");
+        let spec = DesiredSpec { width: 2560, height: 1600, hz: 120, dpi_percent: 100 };
+        mgr.set_physical_privacy(true, "p", "P", spec).unwrap();
+        assert_eq!(hw.st.lock().unwrap().handoff, Some((true, DisplayModeInfo { width: 2560, height: 1600, hz: 120 }, 150)));
+        assert_eq!(mgr.list()[0].dpi_percent, 150);
+        mgr.set_physical_privacy(false, "p", "P", spec).unwrap();
+        let st = hw.st.lock().unwrap();
+        assert!(st.targets[0].active && st.targets[0].position == (0, 0));
+        assert_eq!(st.targets[0].dpi, 150);
+        assert!(!st.primary_scales.is_empty() && st.primary_scales.iter().all(|&n| n == 150), "{:?}", st.primary_scales);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn privacy_dpi_clamp_is_stable_and_headless_uses_requested_scale() {
+        for (physical, maximum, expected) in [(true, 125, 125), (false, 200, 175)] {
+            let hw = FakeHw::new_with_physicals(false);
+            {
+                let mut st = hw.st.lock().unwrap();
+                st.targets[0].active = physical;
+                st.targets[0].dpi = 200;
+                st.max_virtual_dpi = maximum;
+            }
+            let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_clamp_headless");
+            mgr.set_physical_privacy(true, "p", "P", DesiredSpec { dpi_percent: 175, ..Default::default() }).unwrap();
+            assert_eq!(mgr.list()[0].dpi_percent, expected);
+            assert!(!mgr.try_calibrate_drifted_virtuals());
+            // A later reset/cap change is handled once, not every tick.
+            hw.st.lock().unwrap().targets.iter_mut().find(|t| t.is_virtual).unwrap().dpi = 100;
+            if physical { hw.st.lock().unwrap().max_virtual_dpi = 100; }
+            assert!(mgr.try_calibrate_drifted_virtuals());
+            assert_eq!(mgr.list()[0].dpi_percent, if physical { 100 } else { expected });
+            assert!(!mgr.try_calibrate_drifted_virtuals());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn virtual_path(hw: &FakeHw, id: u32) -> ActivePath {
+        let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS).unwrap();
+        active_paths_from_raw(&active, |p| hw.source_device_name(p)).into_iter()
+            .find(|p| p.target_id == id).unwrap()
+    }
+
+    #[test]
+    fn privacy_dpi_persistent_restores_without_changing_config_or_secondary() {
+        for normal in [0, 125] {
+            let hw = FakeHw::new_with_physicals(false);
+            let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_persistent");
+            let v = mgr.add_persistent(1920, 1080, 60).unwrap();
+            let other = mgr.add_remote("p", "P", DisplayKind::Temporary, 1920, 1200, 60, 175).unwrap();
+            if normal > 0 { mgr.set_virtual_dpi(&v.id, &virtual_path(&hw, v.target_id), normal).unwrap(); }
+            let cfg = || std::fs::read(&mgr.inner.config_path).unwrap();
+            let original = cfg();
+            {
+                let mut st = hw.st.lock().unwrap();
+                st.targets[0].dpi = 150;
+                st.targets.iter_mut().find(|t| t.guid == Some(v.guid)).unwrap().dpi = 125;
+            }
+            let scales = || mgr.list().iter().map(|d| (d.id.clone(), d.dpi_percent)).collect::<HashMap<_, _>>();
+            mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).unwrap();
+            assert_eq!(scales()[&v.id], 150);
+            assert_eq!(scales()[&other.id], 175);
+            assert!(!mgr.try_calibrate_drifted_virtuals());
+            hw.st.lock().unwrap().targets.iter_mut().find(|t| t.guid == Some(v.guid)).unwrap().dpi = 100;
+            assert!(mgr.try_calibrate_drifted_virtuals());
+            assert_eq!(scales()[&v.id], 150);
+            assert!(!mgr.try_calibrate_drifted_virtuals());
+            assert_eq!(mgr.inner.state.lock().unwrap().desired.virtuals[0].mode.dpi_percent, normal);
+            assert_eq!(cfg(), original);
+            if normal == 0 {
+                hw.st.lock().unwrap().max_virtual_dpi = 100;
+                assert!(mgr.set_physical_privacy(false, "p", "P", DesiredSpec::default()).is_err());
+                assert!(!mgr.is_physical_privacy_active());
+                hw.st.lock().unwrap().max_virtual_dpi = 200;
+            }
+            mgr.set_physical_privacy(false, "p", "P", DesiredSpec::default()).unwrap();
+            assert_eq!(scales()[&v.id], 125);
+            assert_eq!(scales()[&other.id], 175);
+            assert_eq!(cfg(), original);
+            let st = hw.st.lock().unwrap();
+            assert!(st.targets[0].active && st.targets[0].position == (0, 0));
+            assert!(st.targets.iter().filter(|t| t.is_virtual).all(|t| t.position != (0, 0)));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn privacy_dpi_does_not_write_a_physical_clone_created_by_mode_change() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_late_clone");
+        hw.st.lock().unwrap().primary_fault = Some(PrimaryFault::ClonedOnMode);
+        assert!(mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).is_err());
+        let st = hw.st.lock().unwrap();
+        assert!(st.targets[0].active && st.targets[0].dpi == 125);
+        assert!(st.targets.iter().all(|t| !t.is_virtual));
+        assert!(!mgr.is_physical_privacy_active());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn privacy_dpi_uses_physical_origin_not_first_physical_path() {
+        for physical_primary in [false, true] {
+            let hw = FakeHw::new_with_physicals(physical_primary);
+            let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_origin");
+            let v = mgr.add_remote("p", "P", DisplayKind::Temporary, 1920, 1080, 60, 125).unwrap();
+            {
+                let mut st = hw.st.lock().unwrap();
+                st.targets[0].position = (-2560, 0);
+                st.targets[0].dpi = 200;
+                if physical_primary {
+                    st.targets[1].source_id = 2;
+                    st.targets[1].dpi = 175;
+                } else {
+                    st.targets.iter_mut().find(|t| t.guid == Some(v.guid)).unwrap().position = (0, 0);
+                }
+            }
+            mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).unwrap();
+            assert_eq!(mgr.list()[0].dpi_percent, if physical_primary { 175 } else { 125 });
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn privacy_dpi_manual_scale_survives_keepalive_and_exit() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_manual");
+        let v = mgr.add_persistent(1920, 1080, 60).unwrap();
+        mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).unwrap();
+        assert_eq!(mgr.list()[0].dpi_percent, 125);
+        mgr.set_virtual_dpi(&v.id, &virtual_path(&hw, v.target_id), 175).unwrap();
+        assert_eq!(mgr.list()[0].dpi_percent, 175);
+        assert!(!mgr.try_calibrate_drifted_virtuals());
+        mgr.reconcile().unwrap();
+        mgr.set_physical_privacy(false, "p", "P", DesiredSpec::default()).unwrap();
+        assert_eq!(mgr.list()[0].dpi_percent, 175);
+        assert_eq!(PersistentConfig::load(&mgr.inner.config_path).displays[0].desired_spec().dpi_percent, 175);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn privacy_dpi_failed_entry_restores_existing_auto_scale() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_rollback");
+        let v = mgr.add_persistent(1920, 1080, 60).unwrap();
+        {
+            let mut st = hw.st.lock().unwrap();
+            st.targets[0].dpi = 150;
+            st.targets.iter_mut().find(|t| t.guid == Some(v.guid)).unwrap().dpi = 125;
+            st.force_sdc_rc = Some(31); // Isolation submission fails after the pre-calibration.
+        }
+        assert!(mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).is_err());
+        assert!(!mgr.is_physical_privacy_active());
+        let st = hw.st.lock().unwrap();
+        assert!(st.targets[0].active);
+        assert_eq!(st.targets.iter().find(|t| t.guid == Some(v.guid)).unwrap().dpi, 125);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

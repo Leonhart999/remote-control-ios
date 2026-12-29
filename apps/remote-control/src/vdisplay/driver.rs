@@ -15,10 +15,10 @@ use windows::{
 
 use super::{
     config::{DesiredSpec, DriverState, serial_from_guid},
-    topology::{DisplayModeInfo, apply_target_mode, query_display_mode},
+    topology::{ActivePath, DisplayModeInfo, apply_target_mode, query_display_mode},
 };
 use crate::{
-    ccd::{self, DpiApply, apply_monitor_dpi, query_display_config_raw, query_monitor_dpi},
+    ccd::{self, DpiApply, apply_monitor_dpi, query_display_config_raw, query_monitor_dpi_info},
     vdisplay_driver,
 };
 
@@ -79,8 +79,12 @@ pub(super) trait VdisplayHw: Send + Sync {
     fn target_device_path(&self, adapter: LUID, target: u32) -> Option<String>;
     fn query_mode(&self, device_name: &str) -> Option<DisplayModeInfo>;
     fn apply_mode(&self, device_name: &str, w: u32, h: u32, hz: u32, persist: bool) -> Result<()>;
-    fn query_dpi(&self, adapter: LUID, source_id: u32) -> Option<u16>;
+    fn dpi_info(&self, adapter: LUID, source_id: u32) -> Option<(u16, u16, u16)>;
+    fn query_dpi(&self, adapter: LUID, source_id: u32) -> Option<u16> {
+        self.dpi_info(adapter, source_id).map(|(dpi, _, _)| dpi)
+    }
     fn apply_dpi(&self, adapter: LUID, source_id: u32, percent: u16) -> DpiApply;
+    fn set_virtual_scale(&self, path: &ActivePath, percent: u16) -> Result<u16>;
     fn sleep(&self, d: Duration);
 }
 
@@ -134,11 +138,18 @@ impl VdisplayHw for RealHw {
         let _ = crate::desktop::follow();
         apply_target_mode(device_name, w, h, hz, persist)
     }
-    fn query_dpi(&self, adapter: LUID, source_id: u32) -> Option<u16> {
-        query_monitor_dpi(adapter, source_id)
+    fn dpi_info(&self, adapter: LUID, source_id: u32) -> Option<(u16, u16, u16)> {
+        query_monitor_dpi_info(adapter, source_id)
     }
     fn apply_dpi(&self, adapter: LUID, source_id: u32, percent: u16) -> DpiApply {
         apply_monitor_dpi(adapter, source_id, percent, None)
+    }
+    fn set_virtual_scale(&self, path: &ActivePath, percent: u16) -> Result<u16> {
+        let current = ccd::query_monitor_dpi(path.source_adapter_luid, path.source_id).context("Windows scaling unavailable")?;
+        if percent != 0 {
+            path.apply_dpi(percent, current, None)?;
+        }
+        Ok(if percent == 0 { current } else { percent })
     }
     fn sleep(&self, d: Duration) {
         thread::sleep(d);
