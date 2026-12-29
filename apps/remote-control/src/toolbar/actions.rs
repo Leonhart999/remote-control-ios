@@ -1023,7 +1023,7 @@ fn submit_mon_create(st: &mut State) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Toolbar(Part) }
+pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Toolbar(Part), Minimize, Disconnect }
 
 /// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
 pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
@@ -1208,16 +1208,10 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_pressed = None;
         }
         MonAction::MoreMinimize => {
-            st.more_menu = false;
-            st.more_guide = false;
             st.hover = None;
-            window::minimize();
+            return MonEffect::Minimize;
         }
-        MonAction::MoreDisconnect => {
-            st.more_menu = false;
-            st.more_guide = false;
-            window::disconnect();
-        }
+        MonAction::MoreDisconnect => return MonEffect::Disconnect,
         MonAction::SendMacShortcut(i) => {
             if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
                 st.more_menu = false;
@@ -1961,6 +1955,14 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         window::select_monitor_index(index);
                         if !window::detached() { window::request_remote_windows(false); }
                         changed();
+                    }
+                    Some(MonEffect::Minimize) => {
+                        dismiss();
+                        window::minimize();
+                    }
+                    Some(MonEffect::Disconnect) => {
+                        dismiss();
+                        window::disconnect();
                     }
                     Some(MonEffect::Refresh) => changed(),
                     _ => repaint_pop_now(hwnd),

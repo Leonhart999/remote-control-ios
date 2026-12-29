@@ -1163,58 +1163,46 @@ pub(super) fn launch_session(
     res
 }
 
+// Queue all void tab/session lifecycle commands onto the top-level UI loop so
+// WndProc callbacks never trigger synchronous DestroyWindow re-entrancy.
 pub(crate) fn select_tab(id: SessionId) {
-    if is_shared_ui_thread() {
-        select_tab_on_ui(id);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Select(id));
     }
 }
 
 pub(crate) fn reorder_tab(host_id: HostWindowId, from: usize, to: usize) {
-    if is_shared_ui_thread() {
-        reorder_tab_on_ui(host_id, from, to);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Reorder { host: host_id, from, to });
     }
 }
 
 pub(crate) fn detach_tab(id: SessionId, pos: Option<(i32, i32)>) {
-    if is_shared_ui_thread() {
-        detach_tab_on_ui(id, pos);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Detach { session: id, pos });
     }
 }
 
 pub(crate) fn merge_tab(id: SessionId, target: HostWindowId, index: Option<usize>) {
-    if is_shared_ui_thread() {
-        merge_tab_on_ui(id, target, index);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Merge { session: id, target, index });
     }
 }
 
 pub(crate) fn close_session(id: SessionId) {
-    if is_shared_ui_thread() {
-        close_session_on_ui(id);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::CloseSession(id));
     }
 }
 
 pub(crate) fn reveal_session(id: SessionId) {
-    if is_shared_ui_thread() {
-        reveal_session_on_ui(id, true);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Reveal(id));
     }
 }
 
 pub(crate) fn attach_render(id: SessionId) {
-    if is_shared_ui_thread() {
-        attach_render_on_ui(id);
-    } else if let Some(host) = VIEWER_UI_HOST.get() {
+    if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::AttachRender(id));
     }
 }

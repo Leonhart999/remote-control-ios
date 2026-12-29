@@ -750,6 +750,19 @@ fn validate_mon_draft_accepts_portrait_and_rejects_out_of_range() {
     assert!(validate_mon_draft(&st).is_err());
 }
 
+#[test]
+fn more_disconnect_and_minimize_defer_window_effects() {
+    let mut st = test_state();
+    st.more_menu = true;
+    st.more_guide = true;
+    st.hover = Some((Hot::Part(Part::More), Instant::now()));
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreMinimize), MonEffect::Minimize);
+    assert!(st.more_menu && st.more_guide && st.hover.is_none());
+
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreDisconnect), MonEffect::Disconnect);
+    assert!(st.more_menu && st.more_guide);
+}
+
 fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {
     let bounds = rect(0, 0, px(1100), px(800));
     let plan = plan_cascade_layout(st, px, &test_look(), 18, 36, bounds).unwrap();
