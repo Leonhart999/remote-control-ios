@@ -63,6 +63,7 @@ pub(super) fn test_state() -> State {
         tab_viewport: TabViewport::default(),
         moving_single: false,
         tab_drag: None,
+        merge_preview: None,
         pop_hwnd: HWND::default(),
         tip_hwnd: HWND::default(),
         tab_hwnd: HWND::default(),
@@ -1001,6 +1002,15 @@ fn drop_index_from_slots_splits_at_tab_midpoints() {
     assert_eq!(drop_index_from_slots(&slots, 268), 3);
     assert_eq!(drop_index_from_slots(&[], 50), 0);
 }
+
+#[test]
+fn tab_drag_detaches_when_pointer_leaves_caption_horizontally_or_vertically() {
+    let bounds = RECT { left: 0, top: 0, right: 320, bottom: 200 };
+    assert!(!super::actions::pointer_outside_caption(POINT { x: 120, y: 18 }, bounds, 36, 12));
+    assert!(super::actions::pointer_outside_caption(POINT { x: -13, y: 18 }, bounds, 36, 12));
+    assert!(super::actions::pointer_outside_caption(POINT { x: 120, y: 50 }, bounds, 36, 12));
+}
+
 
 fn test_strip(n: u64) -> TabStrip {
     use crate::tabs::SessionId;

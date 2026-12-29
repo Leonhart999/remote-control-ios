@@ -229,6 +229,9 @@ pub(super) fn spawn_ctrl_read(
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
+                    if matches!(what, crate::proto::HINT_LOCKED | crate::proto::HINT_UAC | crate::proto::HINT_NO_DISPLAY) {
+                        clear_warm_frame();
+                    }
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                     #[cfg(any(win_mac_desktop, linux_desktop))]
                     if what == crate::proto::HINT_LOCKED {
@@ -330,6 +333,7 @@ pub(super) fn spawn_ctrl_read(
                         log!("privacy screen: {} (allowed={allowed}, physical={physical})", if on { "on" } else { "off" });
                     }
                     window::set_privacy_screen(on, error, allowed, physical);
+                    clear_warm_frame();
                     publish_popout_scope(true);
                     if allowed && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
@@ -350,6 +354,7 @@ pub(super) fn spawn_ctrl_read(
                 }
                 Msg::LockState { locked, can_unlock } => {
                     window::set_remote_lock_state(locked, can_unlock);
+                    if locked { clear_warm_frame(); }
                     toolbar::refresh();
                     log!("remote lock state: locked={locked} can_unlock={can_unlock}");
                     #[cfg(any(win_mac_desktop, linux_desktop))]

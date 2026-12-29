@@ -751,6 +751,30 @@ struct DetachSpec {
     caps: std::sync::OnceLock<watch::Receiver<u8>>,
 }
 
+/// A bounded CPU copy of the last composed frame. It is populated only while
+/// handing a tab off, never on the normal frame-present path.
+#[cfg(windows)]
+pub(crate) const MAX_WARM_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct FrameSnapshot {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bgra: Arc<Vec<u8>>,
+    pub(crate) hide_epoch: u64,
+    pub(crate) generation: u64,
+}
+
+#[cfg(windows)]
+impl FrameSnapshot {
+    pub(crate) fn new(width: u32, height: u32, bgra: Vec<u8>, hide_epoch: u64, generation: u64) -> Option<Self> {
+        let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (width != 0 && height != 0 && bytes == bgra.len() && bytes <= MAX_WARM_FRAME_BYTES)
+            .then_some(Self { width, height, bgra: Arc::new(bgra), hide_epoch, generation })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ViewLocal {
     #[cfg(windows)]
@@ -764,6 +788,12 @@ pub(crate) struct ViewLocal {
     private_epoch: AtomicU64,
     picture_epoch: AtomicU64,
     present: Mutex<()>,
+    #[cfg(windows)]
+    warm_frame: Mutex<Option<FrameSnapshot>>,
+    #[cfg(windows)]
+    warm_epoch: AtomicU64,
+    #[cfg(windows)]
+    warm_generation: AtomicU64,
     hub: crate::popout_link::ParentHub,
     pub(crate) terminal: std::sync::OnceLock<(EndpointId, String)>,
     #[cfg(windows)]
@@ -774,6 +804,51 @@ pub(crate) struct ViewLocal {
 
 pub(crate) fn local() -> Arc<ViewLocal> {
     window::current_instance().local.clone()
+}
+
+pub(crate) fn clear_warm_frame() {
+    local().clear_warm_frame();
+}
+
+impl ViewLocal {
+    pub(crate) fn clear_warm_frame(&self) {
+        #[cfg(windows)]
+        {
+            let mut slot = self.warm_frame.lock().unwrap();
+            self.warm_generation.fetch_add(1, Ordering::AcqRel);
+            slot.take();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn invalidate_warm_frame(&self, hide_epoch: u64) {
+        let mut slot = self.warm_frame.lock().unwrap();
+        self.warm_epoch.store(hide_epoch, Ordering::Release);
+        self.warm_generation.fetch_add(1, Ordering::AcqRel);
+        slot.take();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn warm_generation(&self) -> u64 {
+        self.warm_generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn store_warm_frame(&self, frame: FrameSnapshot) {
+        let mut slot = self.warm_frame.lock().unwrap();
+        if self.warm_epoch.load(Ordering::Acquire) == frame.hide_epoch
+            && self.warm_generation.load(Ordering::Acquire) == frame.generation
+        {
+            *slot = Some(frame);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn warm_frame(&self, hide_epoch: u64) -> Option<FrameSnapshot> {
+        self.warm_frame.lock().unwrap().as_ref()
+            .filter(|frame| frame.hide_epoch == hide_epoch)
+            .cloned()
+    }
 }
 
 #[cfg(windows)]
@@ -1540,12 +1615,11 @@ pub(crate) fn popout_picture_wait(waiting: bool) {
             false
         }
     };
+    if changed { clear_warm_frame(); }
     #[cfg(target_os = "macos")]
     if changed {
         crate::macviewer::clear_current_picture();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = changed;
 }
 
 // Serialize only the final detached-window pixel consumer against permission changes.
@@ -1587,6 +1661,24 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn warm_frame_epoch_clear_rejects_old_in_flight_snapshots() {
+        let local = ViewLocal::default();
+        let old = FrameSnapshot::new(2, 2, vec![1; 16], 0, 0).unwrap();
+        local.store_warm_frame(old.clone());
+        assert!(local.warm_frame(0).is_some());
+        local.invalidate_warm_frame(1);
+        assert!(local.warm_frame(0).is_none());
+        local.store_warm_frame(old);
+        assert!(local.warm_frame(1).is_none());
+        let current = FrameSnapshot::new(2, 2, vec![2; 16], 1, 1).unwrap();
+        local.store_warm_frame(current);
+        assert!(local.warm_frame(1).is_some());
+        let too_large = vec![0; MAX_WARM_FRAME_BYTES + 4];
+        assert!(FrameSnapshot::new(1, (MAX_WARM_FRAME_BYTES / 4) as u32 + 1, too_large, 1, 1).is_none());
+    }
 
     #[test]
     fn scroll_inversion_is_live_shared_stamped_and_wheel_only() {

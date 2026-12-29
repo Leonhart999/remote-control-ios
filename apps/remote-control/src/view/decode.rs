@@ -668,6 +668,32 @@ impl Renderer {
     }
 }
 
+fn capture_warm_frame(
+    pres: &mut Presenter,
+    gpu: &Gpu,
+    sh: &Shared,
+    last: &Option<(Picture, (u32, u32))>,
+) {
+    let Some((pic, size)) = last else { return };
+    let epoch = window::boss_hide_epoch();
+    let generation = local().warm_generation();
+    if window::boss_hidden()
+        || window::privacy_screen()
+        || window::remote_locked()
+        || matches!(
+            sh.hint.load(Ordering::Acquire),
+            crate::proto::HINT_LOCKED | crate::proto::HINT_UAC | crate::proto::HINT_NO_DISPLAY
+        )
+    {
+        return;
+    }
+    match pres.capture_snapshot(gpu, pic, *size, epoch, generation) {
+        Ok(Some(snapshot)) => local().store_warm_frame(snapshot),
+        Ok(None) => {}
+        Err(e) => log!("warm frame snapshot: {e:#}"),
+    }
+}
+
 fn serve_target(
     renderer: &mut Renderer,
     hwnd: HWND,
@@ -709,14 +735,17 @@ fn serve_target(
         frames.wake();
     }
 
+    let mut snapshot_pending = owner.is_some();
     while !sh.quit.load(Ordering::Relaxed) {
         if switched() {
+            capture_warm_frame(pres.as_mut().expect("present above"), gpu, sh, &last);
             *use_warp = dstate.use_warp;
             *hw_device_losses = dstate.hw_device_losses;
             return Ok(TargetExit::Switched);
         }
         // True background zero-decode: while hidden, drop decoder/picture and do not decode.
         if !frames.tab_visible() {
+            capture_warm_frame(pres.as_mut().expect("present above"), gpu, sh, &last);
             dec = None;
             last = None;
             pending_present = false;
@@ -730,6 +759,7 @@ fn serve_target(
             continue;
         }
         if std::mem::take(&mut dstate.discard_picture) {
+            local().clear_warm_frame();
             dec = None;
             last = None;
             pending_present = false;
@@ -740,6 +770,7 @@ fn serve_target(
         }
         let now = current_epoch();
         if epoch != now {
+            local().clear_warm_frame();
             epoch = now;
             dec = None;
             last = None;
@@ -807,6 +838,36 @@ fn serve_target(
             window::close();
             break;
         }
+        if snapshot_pending {
+            if window::boss_hidden()
+                || window::privacy_screen()
+                || window::remote_locked()
+                || matches!(
+                    sh.hint.load(Ordering::Acquire),
+                    crate::proto::HINT_LOCKED | crate::proto::HINT_UAC | crate::proto::HINT_NO_DISPLAY
+                )
+            {
+                snapshot_pending = false;
+            } else {
+                let hide_epoch = window::boss_hide_epoch();
+                if let Some(snapshot) = local().warm_frame(hide_epoch) {
+                    match pres.as_mut().expect("present above").present_snapshot(gpu, &snapshot) {
+                        Ok(true) => {
+                            snapshot_pending = false;
+                            blank_pending = false;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            log!("warm frame present: {e:#}");
+                            local().clear_warm_frame();
+                            snapshot_pending = false;
+                        }
+                    }
+                } else {
+                    snapshot_pending = false;
+                }
+            }
+        }
         if blank_pending {
             match pres.as_mut().expect("present above").blank(gpu) {
                 Ok(shown) => blank_pending = !shown,
@@ -863,6 +924,7 @@ fn serve_target(
             return Ok(TargetExit::SessionEnded);
         }
         if switched() {
+            capture_warm_frame(pres.as_mut().expect("present above"), gpu, sh, &last);
             *use_warp = dstate.use_warp;
             *hw_device_losses = dstate.hw_device_losses;
             return Ok(TargetExit::Switched);
@@ -940,6 +1002,7 @@ fn serve_target(
                     blank_pending = false;
                     shown = true;
                     pending_present = false;
+                    local().clear_warm_frame();
                     crate::trace::mark(f.frame, "shown", None);
                     let mut rs = sh.render.lock().unwrap();
                     rs.presented += 1;

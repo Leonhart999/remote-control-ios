@@ -692,6 +692,8 @@ fn more_guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal
         (tr("全屏 / 退出全屏", "Toggle fullscreen"), label(Action::Fullscreen)),
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), label(Action::Release)),
         (tr("切换游戏鼠标", "Toggle game mouse"), label(Action::GameMouse)),
+        (tr("上一个标签页", "Previous tab"), label(Action::PrevTab)),
+        (tr("下一个标签页", "Next tab"), label(Action::NextTab)),
         (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
         (tr("退出远程会话", "Close remote session"), label(Action::Quit)),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),

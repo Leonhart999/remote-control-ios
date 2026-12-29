@@ -169,16 +169,20 @@ pub(crate) enum Action {
     Sas,
     Quit,
     GameMouse,
+    PrevTab,
+    NextTab,
 }
 
 impl Action {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Boss,
         Self::Fullscreen,
         Self::Release,
         Self::Sas,
         Self::Quit,
         Self::GameMouse,
+        Self::PrevTab,
+        Self::NextTab,
     ];
 
     pub(crate) fn supported_on_current_platform(self) -> bool {
@@ -194,12 +198,14 @@ impl Action {
             Self::Sas => "hk_sas",
             Self::Quit => "hk_quit",
             Self::GameMouse => "hk_game_mouse",
+            Self::PrevTab => "hk_prev_tab",
+            Self::NextTab => "hk_next_tab",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Hotkeys([Option<Hotkey>; 6]);
+pub(crate) struct Hotkeys([Option<Hotkey>; 8]);
 
 impl Default for Hotkeys {
     fn default() -> Self {
@@ -210,6 +216,8 @@ impl Default for Hotkeys {
             key(0x23, CTRL | ALT),
             key(b'Q', CTRL | ALT | SHIFT),
             key(b'G', CTRL | ALT | SHIFT),
+            key(0x21, CTRL | ALT),
+            key(0x22, CTRL | ALT),
         ])
     }
 }
@@ -236,7 +244,7 @@ impl Hotkeys {
         Self::new(entries)
     }
 
-    pub(crate) fn new(entries: [Option<Hotkey>; 6]) -> Result<Self, &'static str> {
+    pub(crate) fn new(entries: [Option<Hotkey>; 8]) -> Result<Self, &'static str> {
         for (i, action) in Action::ALL.into_iter().enumerate() {
             let Some(h) = entries[i] else { continue };
             if action == Action::Boss {
@@ -269,15 +277,22 @@ impl Hotkeys {
         }
     }
 
-    /// Read six fields in Action::ALL order; use `-` for disabled.
+    /// Read shortcut fields in Action::ALL order; use `-` for disabled.
     #[cfg(feature = "desktop")]
     pub(crate) fn parse_fields(fields: &[&str]) -> Result<Self, &'static str> {
-        if fields.len() != Action::ALL.len() {
-            return Err("expected six shortcut fields");
+        if fields.len() != 6 && fields.len() != Action::ALL.len() {
+            return Err("expected six or eight shortcut fields");
         }
-        let mut entries = [None; Action::ALL.len()];
+        let mut entries = Self::default().0;
         for (slot, field) in entries.iter_mut().zip(fields) {
             *slot = Self::parse_value(field)?;
+        }
+        if fields.len() == 6 {
+            for idx in 6..Action::ALL.len() {
+                if entries[..idx].contains(&entries[idx]) {
+                    entries[idx] = None;
+                }
+            }
         }
         Self::new(entries)
     }
@@ -698,6 +713,9 @@ mod tests {
     #[test]
     fn validates_whole_set_and_reserved_keys() {
         let keys = Hotkeys::default();
+        assert!(keys.get(Action::PrevTab).is_some());
+        assert!(keys.get(Action::NextTab).is_some());
+        assert!(keys.with(Action::PrevTab, keys.get(Action::NextTab)).is_err());
         for name in [
             "Esc",
             "Tab",
@@ -751,13 +769,12 @@ mod tests {
         assert_eq!(defaults.get(Action::GameMouse).unwrap().to_string(), "Ctrl+Alt+Shift+G");
         let keys = defaults.with(Action::Quit, None).unwrap().with(Action::GameMouse, None).unwrap();
         let encoded = keys.ipc_fields();
-        assert!(encoded.ends_with("\t-\t-"));
-        assert_eq!(encoded.split('\t').count(), 6);
+        let fields = encoded.split('\t').collect::<Vec<_>>();
+        assert_eq!(fields.len(), Action::ALL.len());
+        assert_eq!(fields[Action::Quit as usize], "-");
+        assert_eq!(fields[Action::GameMouse as usize], "-");
         assert!(Hotkeys::parse_fields(&["-"; 5]).is_err());
-        assert_eq!(
-            Hotkeys::parse_fields(&encoded.split('\t').collect::<Vec<_>>()),
-            Ok(keys)
-        );
+        assert_eq!(Hotkeys::parse_fields(&fields), Ok(keys));
         assert!(Hotkeys::parse_fields(&["F13"; 4]).is_err());
     }
 

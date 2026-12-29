@@ -810,6 +810,29 @@ fn input_active() -> bool {
     window::input() && !window::current_instance().viewer.input_released.load(Ordering::Acquire)
 }
 
+fn cycle_native_tab(action: Shortcut) {
+    let Some(win) = with_ui(|ui| ui.as_ref().map(|ui| ui.window.clone())) else { return };
+    let Some(group) = win.tabGroup() else { return };
+    let windows = TABS.with_borrow(|tabs| {
+        tabs.iter().filter_map(|tab| {
+            let candidate = tab.context.ui.borrow().as_ref().map(|ui| ui.window.clone())?;
+            let candidate_group = candidate.tabGroup()?;
+            std::ptr::eq(&*candidate_group, &*group).then_some(candidate)
+        }).collect::<Vec<_>>()
+    });
+    if windows.len() < 2 { return; }
+    let selected = group.selectedWindow().unwrap_or_else(|| win.clone());
+    let Some(index) = windows.iter().position(|candidate| std::ptr::eq(&**candidate, &*selected)) else { return };
+    let next = if action == Shortcut::PrevTab {
+        (index + windows.len() - 1) % windows.len()
+    } else {
+        (index + 1) % windows.len()
+    };
+    release_all();
+    leave_game_mouse(false);
+    group.setSelectedWindow(Some(&windows[next]));
+}
+
 fn run_shortcut(action: Shortcut) {
     if window::is_closed() { return; }
     match action {
@@ -837,6 +860,7 @@ fn run_shortcut(action: Shortcut) {
                 enter_game_mouse(true);
             }
         }
+        Shortcut::PrevTab | Shortcut::NextTab => cycle_native_tab(action),
         Shortcut::Quit => window::disconnect(),
         _ => {}
     }
@@ -2961,6 +2985,8 @@ define_class!(
                         tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del")
                     },
                     Shortcut::GameMouse if window::input() => tr("切换游戏鼠标", "Toggle game mouse"),
+                    Shortcut::PrevTab => tr("上一个标签页", "Previous tab"),
+                    Shortcut::NextTab => tr("下一个标签页", "Next tab"),
                     Shortcut::Quit => tr("断开连接", "Disconnect"),
                     _ => continue,
                 };

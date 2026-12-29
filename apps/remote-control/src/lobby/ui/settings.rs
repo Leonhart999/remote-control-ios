@@ -30,6 +30,8 @@ fn action_short_name(action: Action) -> &'static str {
         Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
         Action::Quit => tr("退出远程会话", "Quit session"),
         Action::GameMouse => tr("切换游戏鼠标", "Toggle game mouse"),
+        Action::PrevTab => tr("上一个标签页", "Previous tab"),
+        Action::NextTab => tr("下一个标签页", "Next tab"),
     }
 }
 

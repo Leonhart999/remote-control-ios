@@ -71,6 +71,8 @@ mod liquid_glass;
 pub(crate) const ENABLE_LIQUID_GLASS: bool = true;
 
 const ESC_HOLD_MS: u64 = 1000;
+const DRAG_HOVER_INTERVAL: Duration = Duration::from_millis(40);
+const DRAG_HOVER_THRESHOLD: f64 = 8.0;
 
 #[derive(Clone, Default)]
 pub struct Handle {
@@ -491,6 +493,11 @@ pub(crate) fn session_tabs() -> Vec<SessionTab> {
             with_instance(workspace.session(id).unwrap().clone(), || tab(id))
         }).collect()
     })
+}
+
+fn adjacent_tab_index(index: usize, len: usize, previous: bool) -> Option<usize> {
+    if len < 2 || index >= len { return None; }
+    Some(if previous { (index + len - 1) % len } else { (index + 1) % len })
 }
 
 fn monitor_switch_locked() -> bool {
@@ -2680,6 +2687,8 @@ struct ActiveViewer {
     mod_swap: crate::keys::ModSwapLatch,
     modifiers: ModifiersState,
     cursor_phys: Option<(f64, f64)>,
+    drag_hover_pos: Option<(f64, f64)>,
+    drag_hover_at: Option<Instant>,
     video_rect_phys: [f32; 4],
     fullscreen: bool,
     pinned: bool,
@@ -2702,12 +2711,13 @@ struct ViewerApp {
     hosted: bool,
     windows: HashMap<WindowId, ActiveViewer>,
     host_windows: HashMap<crate::tabs::HostWindowId, WindowId>,
+    drag_source: Option<crate::tabs::HostWindowId>,
     error: Option<anyhow::Error>,
 }
 
 impl ViewerApp {
     fn new(proxy: EventLoopProxy<ViewerEvent>, hosted: bool) -> Self {
-        Self { proxy, hosted, windows: HashMap::new(), host_windows: HashMap::new(), error: None }
+        Self { proxy, hosted, windows: HashMap::new(), host_windows: HashMap::new(), drag_source: None, error: None }
     }
 
     fn init_viewer(&self, el: &ActiveEventLoop, instance: Arc<WindowInstance>, show: bool) -> Result<ActiveViewer> {
@@ -2782,6 +2792,8 @@ impl ViewerApp {
             mod_swap: crate::keys::ModSwapLatch::default(),
             modifiers: ModifiersState::empty(),
             cursor_phys: None,
+            drag_hover_pos: None,
+            drag_hover_at: None,
             video_rect_phys: [0.0; 4],
             fullscreen: start_full,
             pinned: false,
@@ -2807,6 +2819,78 @@ impl ViewerApp {
             }
             viewer.window.focus_window();
         });
+    }
+
+    fn clear_drag_hover(&mut self) {
+        self.drag_source = None;
+        for viewer in self.windows.values_mut() {
+            let redraw = viewer.toolbar.drop_hovered() || viewer.drag_hover_pos.is_some();
+            viewer.toolbar.set_drop_hovered(false);
+            viewer.drag_hover_pos = None;
+            viewer.drag_hover_at = None;
+            if redraw { viewer.window.request_redraw(); }
+        }
+    }
+
+    fn update_drag_hover(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
+        let Some(current_host) = self.host_windows.iter().find_map(|(host, window)| (*window == id).then_some(*host)) else {
+            self.clear_drag_hover();
+            return;
+        };
+        let source = self.drag_source.or_else(|| {
+            let viewer = self.windows.get(&id)?;
+            (viewer.toolbar.is_tab_dragging() && x11_window_id(&viewer.window).is_some()).then_some(current_host)
+        });
+        let Some(source) = source else {
+            self.clear_drag_hover();
+            return;
+        };
+        let Some(&source_window) = self.host_windows.get(&source) else {
+            self.clear_drag_hover();
+            return;
+        };
+        let Some(source_viewer) = self.windows.get(&source_window) else {
+            self.clear_drag_hover();
+            return;
+        };
+        if x11_window_id(&source_viewer.window).is_none() {
+            self.clear_drag_hover();
+            return;
+        }
+        self.drag_source = Some(source);
+        let now = Instant::now();
+        let Some(current_viewer) = self.windows.get(&id) else { self.clear_drag_hover(); return };
+        let Some(origin) = current_viewer.window.inner_position().ok() else { self.clear_drag_hover(); return };
+        let x = origin.x as f64 + position.x;
+        let y = origin.y as f64 + position.y;
+        if let (Some(previous), Some(at)) = (source_viewer.drag_hover_pos, source_viewer.drag_hover_at) {
+            let distance = (x - previous.0).hypot(y - previous.1);
+            if now.saturating_duration_since(at) < DRAG_HOVER_INTERVAL && distance < DRAG_HOVER_THRESHOLD {
+                return;
+            }
+        }
+        if let Some(source_viewer) = self.windows.get_mut(&source_window) {
+            source_viewer.drag_hover_pos = Some((x, y));
+            source_viewer.drag_hover_at = Some(now);
+        }
+        let target = self.host_windows.iter().find_map(|(&host, window)| {
+            if host == source { return None; }
+            let viewer = self.windows.get(window)?;
+            if viewer.window.is_minimized() == Some(true) { return None; }
+            let xid = x11_window_id(&viewer.window)?;
+            let local = x11_client_drop(xid, x, y, viewer.ctx.pixels_per_point())?;
+            viewer.toolbar.tab_drop_zone()?.contains(local).then_some(host)
+        });
+        let windows: Vec<_> = self.host_windows.iter().map(|(&host, &window)| (host, window)).collect();
+        for (host, window) in windows {
+            if let Some(viewer) = self.windows.get_mut(&window) {
+                let hovered = Some(host) == target;
+                if viewer.toolbar.drop_hovered() != hovered {
+                    viewer.toolbar.set_drop_hovered(hovered);
+                    viewer.window.request_redraw();
+                }
+            }
+        }
     }
 
     // X11 exposes client origins. On Wayland the tab menu supplies the destination.
@@ -3564,6 +3648,14 @@ impl ActiveViewer {
                     self.release_input();
                     self.minimize();
                 }
+                Action::PrevTab | Action::NextTab => {
+                    let tabs = session_tabs();
+                    let current = SessionId(current_instance().session_id.load(Ordering::Acquire));
+                    let Some(index) = tabs.iter().position(|tab| tab.id == current) else { return };
+                    let Some(next) = adjacent_tab_index(index, tabs.len(), action == Action::PrevTab) else { return };
+                    self.release_input();
+                    tab_action(toolbar::TabAction::Select(tabs[next].id));
+                }
             },
             Route::Monitor(m) => pick_monitor(m),
             Route::Remote { scan, down } => {
@@ -3709,6 +3801,15 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => self.update_drag_hover(id, *position),
+            WindowEvent::CursorLeft { .. } => {
+                if self.drag_source.is_none() { self.clear_drag_hover(); }
+            }
+            WindowEvent::Focused(false) => self.clear_drag_hover(),
+            WindowEvent::MouseInput { state: ElementState::Released, .. } => self.clear_drag_hover(),
+            _ => {}
+        }
         let Some(v) = self.windows.get_mut(&id) else { return };
         let _binding = bind_instance(v.instance.clone());
         match event {
@@ -4078,6 +4179,14 @@ fn map_mouse_button(b: MouseButton) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_tab_index_wraps_and_rejects_singletons() {
+        assert_eq!(adjacent_tab_index(0, 3, true), Some(2));
+        assert_eq!(adjacent_tab_index(2, 3, false), Some(0));
+        assert_eq!(adjacent_tab_index(1, 1, false), None);
+        assert_eq!(adjacent_tab_index(3, 3, true), None);
+    }
 
     #[test]
     fn popout_ownership_filters_session_chips_until_real_child_eof() {

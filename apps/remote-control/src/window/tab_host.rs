@@ -72,7 +72,7 @@ enum UiCommand {
     },
     Detach {
         session: SessionId,
-        pos: Option<(i32, i32)>,
+        pos: Option<(POINT, POINT, u32)>,
     },
     Merge {
         session: SessionId,
@@ -667,7 +667,7 @@ pub(super) fn reorder_tab_on_ui(host_id: HostWindowId, from: usize, to: usize) {
     }
 }
 
-pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(i32, i32)>) {
+pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(POINT, POINT, u32)>) {
     let prep = TAB_HOST.with_borrow(|host| {
         let host = host.as_ref()?;
         let src_host = host.workspace.window_for(id)?;
@@ -714,9 +714,12 @@ pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(i32, i32)>) {
         new_host
     });
 
+    let detach_rect = pos.and_then(|(cursor, grab, dpi)| {
+        placement::detach_window_rect(src_hwnd, cursor, grab, dpi)
+    });
     let title = session.state.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
     let opened = with_ui_and_session(new_ui.clone(), session.clone(), || {
-        super::open_existing_session_window(&title, (960, 540), true, pos)
+        super::open_existing_session_window(&title, (960, 540), true, detach_rect)
     }).and_then(|pic| {
         // Before the first renderer request, let that request supply its actual hint and cache.
         let render = src_rh.as_ref().map(|_| crate::view::decode::RenderHost::start_for_picture(pic, hint, cache)).transpose()?;
@@ -1145,11 +1148,11 @@ impl SessionId {
 }
 
 /// Finds another top-level `TabWindow` whose caption/tab-strip area contains `screen_pt`,
-/// returning `(target_host_id, insert_index)` for drag-to-merge.
+/// returning `(target_host_id, target_hwnd, insert_index)` for drag-to-merge.
 pub(crate) fn find_merge_target(
     session_id: SessionId,
     screen_pt: POINT,
-) -> Option<(HostWindowId, Option<usize>)> {
+) -> Option<(HostWindowId, HWND, Option<usize>)> {
     TAB_HOST.with_borrow(|host| {
         let host = host.as_ref()?;
         let src_host = host.workspace.window_for(session_id)?;
@@ -1188,7 +1191,7 @@ pub(crate) fn find_merge_target(
             let cap_h = px(crate::toolbar::CAPTION);
             if pt.x >= 0 && pt.x < cr.right && (0..cap_h).contains(&pt.y) {
                 let insert_idx = crate::toolbar::drop_index_in_ui(&tw.ui.toolbar, pt.x);
-                return Some((host_id, insert_idx));
+                return Some((host_id, tw.hwnd, insert_idx));
             }
         }
         None
@@ -1232,7 +1235,7 @@ pub(crate) fn reorder_tab(host_id: HostWindowId, from: usize, to: usize) {
     }
 }
 
-pub(crate) fn detach_tab(id: SessionId, pos: Option<(i32, i32)>) {
+pub(crate) fn detach_tab(id: SessionId, pos: Option<(POINT, POINT, u32)>) {
     if let Some(host) = VIEWER_UI_HOST.get() {
         let _ = host.send(UiCommand::Detach { session: id, pos });
     }

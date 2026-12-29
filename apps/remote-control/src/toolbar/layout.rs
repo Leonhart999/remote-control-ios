@@ -10,7 +10,8 @@ use std::{
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT},
     Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        ClientToScreen, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow,
     },
     UI::{Input::KeyboardAndMouse::{GetCapture, ReleaseCapture}, WindowsAndMessaging::*},
 };
@@ -501,6 +502,12 @@ fn group_title(tab: &TabItem) -> &str {
     if tab.title.is_empty() { tr("远程设备", "Remote") } else { &tab.title }
 }
 
+fn window_caption(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
 fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
     let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
     let screens: i32 = tab.screens.iter().map(|s| c.text_width(&s.label, f) + px(16)).sum();
@@ -515,7 +522,7 @@ fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) 
 // device owns close/drag actions. Screens are targets inside the group.
 fn draw_groups(
     c: &Canvas, p: &Paint, strip: &TabStrip, right: i32, h: i32,
-    viewport: &mut TabViewport, drag: Option<&TabDragState>,
+    viewport: &mut TabViewport, drag: Option<&TabDragState>, merge_preview: Option<usize>,
 ) -> TabRow {
     let px = p.px;
     let pal = p.pal;
@@ -670,8 +677,12 @@ fn draw_groups(
         if hosted { row.hits.push((Hot::Tab(tab.id), group)); }
         x = group.right + gap;
     }
-    if let Some(d) = drag.filter(|d| d.active && d.display_id.is_none() && !d.detached_zone) {
-        let insertion = row.slots.iter().find(|(i, _, _)| *i == d.drop_index).map_or(x, |(_, _, r)| r.left);
+    let insertion_index = drag
+        .filter(|d| d.active && d.display_id.is_none() && !d.detached_zone)
+        .map(|d| d.drop_index)
+        .or(merge_preview);
+    if let Some(index) = insertion_index {
+        let insertion = row.slots.iter().find(|(i, _, _)| *i == index).map_or(x, |(_, _, r)| r.left);
         let bar_x = insertion - gap / 2;
         c.fill(&rect(bar_x - 1, top, bar_x + 1, bottom), rgb(pal.primary));
     }
@@ -731,9 +742,9 @@ pub(super) fn draw_tabbed_caption(
     let cw = px(CAP_W);
     let f = c.font(px(IN_CAPTION.font), false);
     let active = unsafe { GetForegroundWindow() } == hwnd;
-    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, drag) = with(|s| {
-        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.files_menu, s.monitor_menu, s.more_menu, s.tab_drag.clone())
-    }).unwrap_or((None, None, false, false, false, false, false, false, None));
+    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, drag, merge_preview) = with(|s| {
+        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.files_menu, s.monitor_menu, s.more_menu, s.tab_drag.clone(), s.merge_preview)
+    }).unwrap_or((None, None, false, false, false, false, false, false, None, None));
     let paint = Paint { px, pf, font: f, hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, live: true, pal };
 
     let badge_w = stable_badge_width(c, &look.badge, f);
@@ -761,7 +772,7 @@ pub(super) fn draw_tabbed_caption(
     let tabs_right = (dx - gap).max((dx - px(5)).min(px(200)));
     let mut row = if let Some(strip) = strip {
         let mut viewport = with(|st| std::mem::take(&mut st.tab_viewport)).unwrap_or_default();
-        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref());
+        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref(), merge_preview);
         with(|st| {
             st.tab_viewport = viewport;
             st.screen_keys = std::mem::take(&mut row.keys);
@@ -952,6 +963,8 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
                 Action::Fullscreen,
                 Action::Release,
                 Action::GameMouse,
+                Action::PrevTab,
+                Action::NextTab,
                 Action::Quit,
                 Action::Sas,
             ] {
@@ -1485,6 +1498,9 @@ struct TabPlan {
     pill_y: i32,
     alpha: f32,
     active: bool,
+    drag_card: bool,
+    drag_label: String,
+    drag_badge: String,
 }
 
 struct SyncPlan {
@@ -1609,7 +1625,8 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
         st.collapsed_drawn = false;
     }
     if look.full != st.full {
-        if st.tab_drag.take().is_some() {
+        if let Some(drag) = st.tab_drag.take() {
+            super::actions::clear_merge_preview(&drag);
             *release_capture = Some(if st.full { toolbar() } else { st.owner });
         }
         st.full = look.full;
@@ -1781,6 +1798,9 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
                 pill_y,
                 alpha: tab_a,
                 active: tab_active,
+                drag_card: false,
+                drag_label: String::new(),
+                drag_badge: String::new(),
             }
         });
 
@@ -1924,6 +1944,54 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
             None
         };
 
+        let tab = st
+            .tab_drag
+            .as_ref()
+            .filter(|drag| drag.active && (drag.detached_zone || drag.merge_target.is_some()))
+            .map(|drag| {
+                let w = px(244);
+                let h = px(42);
+                let work = unsafe {
+                    let mon = MonitorFromPoint(drag.last_screen, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        mi.rcWork
+                    } else {
+                        work_area(owner)
+                    }
+                };
+                let r = clamp_rect(
+                    rect(drag.last_screen.x - w / 2, drag.last_screen.y - h / 2,
+                        drag.last_screen.x - w / 2 + w, drag.last_screen.y - h / 2 + h),
+                    &work,
+                    px(4),
+                );
+                let label = window::current_tab_strip()
+                    .and_then(|strip| strip.tabs.into_iter()
+                        .find(|tab| tab.id == drag.session_id)
+                        .map(|tab| group_title(&tab).to_string()))
+                    .unwrap_or_else(|| tr("远程设备", "Remote").to_string());
+                let badge = if let Some(target) = drag.merge_target.and_then(window_caption) {
+                    format!("{} · {target}", tr("合并至", "Merge to"))
+                } else if drag.merge_target.is_some() {
+                    tr("合并至 · 窗口", "Merge to window").to_string()
+                } else {
+                    tr("新窗口", "New window").to_string()
+                };
+                TabPlan {
+                    pos: POINT { x: r.left, y: r.top },
+                    w,
+                    h,
+                    pill_w: 0,
+                    pill_h: 0,
+                    pill_y: 0,
+                    alpha: 1.0,
+                    active: true,
+                    drag_card: true,
+                    drag_label: label,
+                    drag_badge: badge,
+                }
+            });
         Some(SyncPlan {
             pop_hwnd: st.pop_hwnd,
             tip_hwnd: st.tip_hwnd,
@@ -1935,7 +2003,7 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
             bar: None,
             pop,
             tip,
-            tab: None,
+            tab,
         })
     }
 }
@@ -1963,8 +2031,69 @@ fn popup_size(
     }
 }
 
+fn draw_drag_card(tab_hwnd: HWND, tab: &TabPlan) {
+    let radius = (tab.h / 2).max(8);
+    let mut c = Canvas::offscreen(tab.w, tab.h, rgb(0x202532));
+    let card = rect(0, 0, tab.w, tab.h);
+    c.round_alpha(
+        &card,
+        radius,
+        Some((rgb(0x202532), 0.94)),
+        Some((rgb(0xffffff), 0.18, 1)),
+    );
+    let font = c.font(13, false);
+    let dot = rect(12, (tab.h - 8) / 2, 20, (tab.h + 8) / 2);
+    c.round(&dot, 4, Some(rgb(0x69d39a)), None);
+    c.text(
+        &rect(28, 5, tab.w - 78, tab.h - 20),
+        &tab.drag_label,
+        font,
+        rgb(0xf4f6fb),
+        false,
+    );
+    c.text(
+        &rect(28, tab.h - 18, tab.w - 10, tab.h - 4),
+        &tab.drag_badge,
+        font,
+        rgb(0xb8c3d6),
+        false,
+    );
+    c.present_layered_with(tab_hwnd, tab.pos.x, tab.pos.y, |x, y, color| {
+        let alpha = coverage([0.0, 0.0, tab.w as f32, tab.h as f32], radius as f32, x, y) * 0.94;
+        (color, alpha)
+    });
+    unsafe {
+        if !IsWindowVisible(tab_hwnd).as_bool() {
+            let _ = SetWindowPos(
+                tab_hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 fn draw_tab_window(tab_hwnd: HWND, tab: &TabPlan) {
     if tab_hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongW(tab_hwnd, GWL_EXSTYLE);
+        let next = if tab.drag_card {
+            ex | WS_EX_TRANSPARENT.0 as i32
+        } else {
+            ex & !(WS_EX_TRANSPARENT.0 as i32)
+        };
+        if next != ex {
+            SetWindowLongW(tab_hwnd, GWL_EXSTYLE, next);
+        }
+    }
+    if tab.drag_card {
+        draw_drag_card(tab_hwnd, tab);
         return;
     }
     let c = Canvas::offscreen(tab.w, tab.h, rgb(0x000000));
@@ -2232,7 +2361,10 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
 }
 
 fn floating_strip() -> Option<TabStrip> {
-    window::current_tab_strip().filter(|s| s.tabs.len() > 1 || s.tabs.iter().any(|tab| !tab.screens.is_empty()))
+    // Keep the one-tab strip even before a display is available.  Its title is
+    // still a valid drag target, allowing a connecting/screenless session to be
+    // merged or popped out.
+    window::current_tab_strip().filter(|s| !s.tabs.is_empty())
 }
 
 fn sync_file_drop(owner: HWND, pop_hwnd: HWND, files_menu: bool) {
@@ -2284,7 +2416,7 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let h = px(BAR_H);
     let row = if let Some(strip) = strip {
         let right = lay.parts.first().map_or(0, |(_, r)| r.left) - px(6);
-        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref())
+        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref(), st.merge_preview)
     } else { TabRow::default() };
     st.bar_hits = row.hits;
     st.tab_slots = row.slots;

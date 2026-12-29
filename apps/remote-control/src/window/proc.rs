@@ -424,6 +424,11 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         return r;
     }
     match msg {
+        crate::toolbar::WM_APP_TAB_PREVIEW => {
+            let index = (wparam.0 != usize::MAX).then_some(wparam.0);
+            crate::toolbar::set_tab_drop_preview(index);
+            return LRESULT(0);
+        }
         WM_COPYDATA => return LRESULT(unsafe { super::detached::receive_dock(hwnd, wparam, lparam) } as isize),
         windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
             unsafe { handle_drop_files(hwnd, wparam, true) };

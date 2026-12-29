@@ -421,6 +421,12 @@ pub(super) struct TabDragState {
     pub(super) session_id: crate::tabs::SessionId,
     pub(super) display_id: Option<String>,
     pub(super) start_screen: POINT,
+    pub(super) last_screen: POINT,
+    /// Physical cursor offset inside the dragged tab, retained for DPI-aware detach placement.
+    pub(super) grab_offset: POINT,
+    /// Target caption currently showing the temporary insertion marker.
+    pub(super) merge_target: Option<HWND>,
+    pub(super) merge_index: Option<usize>,
     pub(super) active: bool,
     pub(super) detached_zone: bool,
     pub(super) drop_index: usize,
@@ -684,6 +690,8 @@ pub(super) struct State {
     pub(super) tab_viewport: TabViewport,
     pub(super) moving_single: bool,
     pub(super) tab_drag: Option<TabDragState>,
+    /// Temporary insertion marker received from another window's tab drag.
+    pub(super) merge_preview: Option<usize>,
     /// Owned floating windows: `pop_hwnd` (menus/cards), `tip_hwnd` (tooltip), `tab_hwnd` (collapsed grabber).
     pub(super) pop_hwnd: HWND,
     pub(super) tip_hwnd: HWND,

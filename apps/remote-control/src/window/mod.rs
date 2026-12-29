@@ -14,7 +14,7 @@
 use std::{
     cell::Cell,
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, RwLock,
+        Arc, LazyLock, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -85,7 +85,7 @@ pub use displays::{
 #[allow(unused_imports)]
 pub use input::{
     HOOK_TEST_MARK, captured, disconnect, enable_lock_keys, gamepad_focus_state, lock_keys_enabled,
-    release_mouse_capture, release_remote_keys, remote_can_unlock, request_game_mouse, request_manual_unlock,
+    release_mouse_capture, release_remote_keys, remote_can_unlock, remote_locked, request_game_mouse, request_manual_unlock,
     send_chord, send_sas, set_inject_loop_guard, set_remote_lock_state,
 };
 pub use unlock_dialog::{
@@ -321,7 +321,11 @@ pub(crate) fn toggle_local_passthrough_enabled() -> bool {
 
 pub(crate) fn boss_hidden() -> bool {
     let win = current_instance();
-    win.boss_hidden.load(Ordering::Relaxed)
+    win.boss_hidden.load(Ordering::Acquire)
+}
+
+pub(crate) fn boss_hide_epoch() -> u64 {
+    current_instance().boss_hidden.epoch()
 }
 
 fn starting_boss_hidden() -> bool {
@@ -359,7 +363,7 @@ fn set_boss_window_prop(hwnd: HWND, hidden: bool) {
 fn sync_boss_window(hwnd: HWND, hidden: bool) {
     let win = current_instance();
     let native_ctx = ui_ctx();
-    if win.boss_hidden.swap(hidden, Ordering::Relaxed) == hidden {
+    if win.boss_hidden.swap(hidden, Ordering::AcqRel) == hidden {
         return;
     }
     tab_host::sync_boss_hidden(hwnd, hidden);
@@ -526,7 +530,7 @@ fn open_existing_session_window(
     title: &str,
     client: (u32, u32),
     show: bool,
-    pos: Option<(i32, i32)>,
+    pos: Option<RECT>,
 ) -> Result<HWND> {
     let win = current_instance();
     let native_ctx = ui_ctx();
@@ -572,11 +576,15 @@ fn open_existing_session_window(
         let caption = crate::gdi::scale_dpi(GetDpiForSystem())(crate::toolbar::CAPTION);
         let default_w = r.right - r.left;
         let default_h = caption + h + (r.bottom - h);
-        let (mut win_x, mut win_y, win_w, win_h, start_maximized, start_fullscreen) =
+        let (mut win_x, mut win_y, mut win_w, mut win_h, mut start_maximized, mut start_fullscreen) =
             resolve_initial_placement(default_w, default_h);
-        if let Some((px, py)) = pos {
-            win_x = px;
-            win_y = py;
+        if let Some(rc) = pos {
+            win_x = rc.left;
+            win_y = rc.top;
+            win_w = rc.right - rc.left;
+            win_h = rc.bottom - rc.top;
+            start_maximized = false;
+            start_fullscreen = false;
         }
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -731,6 +739,39 @@ pub(crate) struct CaptionPixels {
     pub(crate) bgra: Vec<u8>,
 }
 
+pub(crate) struct BossHiddenState {
+    hidden: AtomicBool,
+    hide_epoch: AtomicU64,
+    local: Weak<crate::view::ViewLocal>,
+}
+
+impl BossHiddenState {
+    fn new(local: &Arc<crate::view::ViewLocal>) -> Self {
+        Self { hidden: AtomicBool::new(false), hide_epoch: AtomicU64::new(0), local: Arc::downgrade(local) }
+    }
+
+    pub(crate) fn load(&self, _ordering: Ordering) -> bool {
+        self.hidden.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn store(&self, hidden: bool, ordering: Ordering) {
+        let _ = self.swap(hidden, ordering);
+    }
+
+    pub(crate) fn swap(&self, hidden: bool, _ordering: Ordering) -> bool {
+        let old = self.hidden.swap(hidden, Ordering::AcqRel);
+        if old != hidden && hidden {
+            let epoch = self.hide_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            if let Some(local) = self.local.upgrade() { local.invalidate_warm_frame(epoch); }
+        }
+        old
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.hide_epoch.load(Ordering::Acquire)
+    }
+}
+
 pub struct WindowInstance {
     pub(crate) local: Arc<crate::view::ViewLocal>,
     pub(crate) session_id: AtomicU64,
@@ -759,7 +800,7 @@ pub struct WindowInstance {
     has_frame: AtomicBool,
     /// Callback invoked on `WM_SIZE` to wake the render thread immediately.
     resize_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    boss_hidden: AtomicBool,
+    boss_hidden: BossHiddenState,
     pub(crate) input: input::InputState,
     pub(crate) game: game_mouse::GameMouseState,
     pub(crate) displays: displays::DisplaysState,
@@ -771,9 +812,10 @@ pub struct WindowInstance {
 
 impl WindowInstance {
     fn empty() -> Self {
+        let local = Arc::new(crate::view::ViewLocal::default());
         Self {
             profile: ViewerProfile::default(),
-            local: Default::default(),
+            local: local.clone(),
             session_id: AtomicU64::new(0),
             host_window_id: AtomicU64::new(0),
             tab_visible: Arc::new(AtomicBool::new(true)),
@@ -794,7 +836,7 @@ impl WindowInstance {
             preview_mode: AtomicBool::new(false),
             has_frame: AtomicBool::new(false),
             resize_wake: Mutex::new(None),
-            boss_hidden: AtomicBool::new(false),
+            boss_hidden: BossHiddenState::new(&local),
             input: input::InputState::new(),
             game: game_mouse::GameMouseState::new(),
             displays: displays::DisplaysState::new(),

@@ -749,6 +749,7 @@ pub(super) fn run_connected(
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                        clear_warm_frame();
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
@@ -789,6 +790,7 @@ pub(super) fn run_connected(
                     }
                     Err(reason) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                        clear_warm_frame();
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
                         let silent = sh.silent.load(Ordering::SeqCst);

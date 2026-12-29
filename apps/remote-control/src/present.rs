@@ -291,6 +291,50 @@ pub fn is_minimized(hwnd: HWND) -> bool {
     }
 }
 
+fn shrink_bgra(width: u32, height: u32, src: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+    let max_side = 1920u32;
+    let scale = (max_side as f64 / width.max(height) as f64).min(1.0);
+    let out_w = ((width as f64 * scale).round() as u32).max(1);
+    let out_h = ((height as f64 * scale).round() as u32).max(1);
+    let out_len = (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?;
+    (out_len <= crate::view::MAX_WARM_FRAME_BYTES).then(|| {
+        if (out_w, out_h) == (width, height) {
+            return (out_w, out_h, src);
+        }
+        let mut out = vec![0; out_len];
+        for y in 0..out_h {
+            let sy = (y as u64 * height as u64 / out_h as u64) as usize;
+            for x in 0..out_w {
+                let sx = (x as u64 * width as u64 / out_w as u64) as usize;
+                let si = (sy * width as usize + sx) * 4;
+                let di = (y as usize * out_w as usize + x as usize) * 4;
+                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+        (out_w, out_h, out)
+    })
+}
+
+fn expand_bgra(snapshot: &crate::view::FrameSnapshot, size: (u32, u32)) -> Vec<u8> {
+    let (width, height) = size;
+    let mut out = vec![0; width as usize * height as usize * 4];
+    let scale = (width as f64 / snapshot.width as f64).min(height as f64 / snapshot.height as f64);
+    let draw_w = ((snapshot.width as f64 * scale).round() as u32).min(width);
+    let draw_h = ((snapshot.height as f64 * scale).round() as u32).min(height);
+    let left = (width - draw_w) / 2;
+    let top = (height - draw_h) / 2;
+    for y in 0..draw_h {
+        let sy = (y as u64 * snapshot.height as u64 / draw_h.max(1) as u64) as usize;
+        for x in 0..draw_w {
+            let sx = (x as u64 * snapshot.width as u64 / draw_w.max(1) as u64) as usize;
+            let si = (sy * snapshot.width as usize + sx) * 4;
+            let di = ((top + y) as usize * width as usize + (left + x) as usize) * 4;
+            out[di..di + 4].copy_from_slice(&snapshot.bgra[si..si + 4]);
+        }
+    }
+    out
+}
+
 impl Presenter {
     pub fn new(gpu: &Gpu, hwnd: HWND) -> Result<Presenter> {
         unsafe {
@@ -445,6 +489,134 @@ impl Presenter {
         }
     }
 
+    fn mark_shown(&mut self) {
+        if !self.shown {
+            self.shown = true;
+            if self.liquid_glass.is_some() {
+                crate::liquid_glass::set_gpu_ready(self.hwnd, true);
+                self.window.notify_caption_mode();
+            }
+        }
+    }
+
+    unsafe fn draw_picture(
+        &mut self,
+        gpu: &Gpu,
+        pic: &Picture,
+        stream: (u32, u32),
+        back: &ID3D11Texture2D,
+        dest: RECT,
+        top: u32,
+    ) -> Result<()> {
+        let ayuv = pic.is_ayuv();
+        if (ayuv && self.ayuv_uses_vp) || !self.shade(gpu, pic, stream, back, dest, ayuv)? {
+            let result = (|| {
+                if self.vp.as_ref().is_none_or(|v| v.input != stream) {
+                    self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
+                }
+                self.vp.as_mut().expect("set above").blt_cached(&pic.tex, pic.slice, back, dest)
+            })();
+            if let Err(e) = result {
+                if ayuv && crate::gpu::route_rejected(&e) && gpu.device_removed_reason().is_none() {
+                    return Err(e.context(crate::decode::AyuvUnavailable));
+                }
+                return Err(e);
+            }
+            self.ayuv_uses_vp |= ayuv;
+        }
+        if let Err(e) = self.overlay_cursor(gpu, stream, back, dest, top) {
+            crate::log!("cursor overlay: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// Capture one frame for a tab handoff. This is intentionally an
+    /// on-demand GPU->CPU readback, never part of the normal 60fps path.
+    pub(crate) fn capture_snapshot(
+        &mut self,
+        gpu: &Gpu,
+        pic: &Picture,
+        stream: (u32, u32),
+        hide_epoch: u64,
+        generation: u64,
+    ) -> Result<Option<crate::view::FrameSnapshot>> {
+        unsafe {
+            if is_minimized(self.hwnd) || !self.resize_to_client()? || !self.wait_ready(0) {
+                return Ok(None);
+            }
+            let top = crate::window::video_top_px(self.hwnd);
+            let dest = crate::window::video_dest(stream, self.size, top);
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            self.draw_picture(gpu, pic, stream, &back, dest, top as u32)?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            back.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut staging = None;
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.context("no snapshot staging texture")?;
+            gpu.ctx.CopyResource(&staging, &back);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("Map(snapshot)")?;
+            let pitch = mapped.RowPitch as usize;
+            let row = self.size.0 as usize * 4;
+            let valid = !mapped.pData.is_null() && pitch >= row;
+            let pixels = if valid {
+                let mut pixels = vec![0; row * self.size.1 as usize];
+                for (y, dst) in pixels.chunks_exact_mut(row).enumerate() {
+                    std::ptr::copy_nonoverlapping(mapped.pData.cast::<u8>().add(y * pitch), dst.as_mut_ptr(), row);
+                }
+                pixels
+            } else {
+                Vec::new()
+            };
+            gpu.ctx.Unmap(&staging, 0);
+            anyhow::ensure!(valid, "invalid snapshot mapping");
+            let Some((width, height, pixels)) = shrink_bgra(self.size.0, self.size.1, pixels) else {
+                return Ok(None);
+            };
+            Ok(crate::view::FrameSnapshot::new(width, height, pixels, hide_epoch, generation))
+        }
+    }
+
+    /// Presents a previously captured CPU frame without marking picture-ready or
+    /// changing first-frame/watchdog state.
+    pub(crate) fn present_snapshot(&mut self, gpu: &Gpu, snapshot: &crate::view::FrameSnapshot) -> Result<bool> {
+        if crate::window::boss_hidden()
+            || crate::window::boss_hide_epoch() != snapshot.hide_epoch
+            || crate::window::privacy_screen()
+            || crate::window::remote_locked()
+        {
+            return Ok(false);
+        }
+        unsafe {
+            if is_minimized(self.hwnd) || !self.resize_to_client()? || !self.wait_ready(0) {
+                return Ok(false);
+            }
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            if (snapshot.width, snapshot.height) == self.size {
+                gpu.ctx.UpdateSubresource(&back, 0, None, snapshot.bgra.as_ptr().cast(), self.size.0 * 4, 0);
+            } else {
+                let pixels = expand_bgra(snapshot, self.size);
+                gpu.ctx.UpdateSubresource(&back, 0, None, pixels.as_ptr().cast(), self.size.0 * 4, 0);
+            }
+            self.composite(gpu, &back, crate::window::video_top_px(self.hwnd) as u32)?;
+            drop(back);
+            if crate::window::boss_hidden()
+                || crate::window::boss_hide_epoch() != snapshot.hide_epoch
+                || crate::window::privacy_screen()
+                || crate::window::remote_locked()
+            {
+                return Ok(false);
+            }
+            let shown = self.submit(0, false)?;
+            if shown { self.mark_shown(); }
+            Ok(shown)
+        }
+    }
+
     /// Draws `pic` (showing the top-left `stream` pixels of it) letterboxed into the window.
     /// Returns `Ok(None)` when skipped (window minimized, zero-sized, or wait timed out).
     pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32)) -> Result<Option<()>> {
@@ -455,25 +627,7 @@ impl Presenter {
             let top = crate::window::video_top_px(self.hwnd);
             let dest = crate::window::video_dest(stream, self.size, top);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let ayuv = pic.is_ayuv();
-            if (ayuv && self.ayuv_uses_vp) || !self.shade(gpu, pic, stream, &back, dest, ayuv)? {
-                let result = (|| {
-                    if self.vp.as_ref().is_none_or(|v| v.input != stream) {
-                        self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
-                    }
-                    self.vp.as_mut().expect("set above").blt_cached(&pic.tex, pic.slice, &back, dest)
-                })();
-                if let Err(e) = result {
-                    if ayuv && crate::gpu::route_rejected(&e) && gpu.device_removed_reason().is_none() {
-                        return Err(e.context(crate::decode::AyuvUnavailable));
-                    }
-                    return Err(e);
-                }
-                self.ayuv_uses_vp |= ayuv;
-            }
-            if let Err(e) = self.overlay_cursor(gpu, stream, &back, dest, top as u32) {
-                crate::log!("cursor overlay: {e:#}");
-            }
+            self.draw_picture(gpu, pic, stream, &back, dest, top as u32)?;
             self.composite(gpu, &back, top as u32)?;
             drop(back);
             let own_refresh = self.shown && self.window.own_refresh();
@@ -485,13 +639,7 @@ impl Presenter {
                 self.cur_latency = want_latency;
             }
             if !self.submit(u32::from(own_refresh), true)? { return Ok(None); }
-            if !self.shown {
-                self.shown = true;
-                if self.liquid_glass.is_some() {
-                    crate::liquid_glass::set_gpu_ready(self.hwnd, true);
-                    self.window.notify_caption_mode();
-                }
-            }
+            self.mark_shown();
             Ok(Some(()))
         }
     }

@@ -662,6 +662,7 @@ pub(crate) struct ToolbarUi {
     bar_anim: f32,
     bar_anim_at: Instant,
     last_fullscreen: bool,
+    drop_hovered: bool,
     bar_rect: Option<Rect>,
     popup_rect: Option<Rect>,
     no_display_rect: Option<Rect>,
@@ -694,6 +695,7 @@ impl ToolbarUi {
             bar_anim: 0.0,
             bar_anim_at: now,
             last_fullscreen: false,
+            drop_hovered: false,
             bar_rect: None,
             popup_rect: None,
             no_display_rect: None,
@@ -807,6 +809,18 @@ impl ToolbarUi {
 
     pub(crate) fn is_dragging(&self) -> bool {
         self.pill.dragging || self.tabs.dragging || self.dock_dragging
+    }
+
+    pub(crate) fn is_tab_dragging(&self) -> bool {
+        self.tabs.dragging
+    }
+
+    pub(crate) fn set_drop_hovered(&mut self, hovered: bool) {
+        self.drop_hovered = hovered;
+    }
+
+    pub(crate) fn drop_hovered(&self) -> bool {
+        self.drop_hovered
     }
 
     /// Returns `(closed_popup, collapsed_pill)`.
@@ -1140,6 +1154,11 @@ impl ToolbarUi {
         ui.ctx()
             .layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("rc_caption_sep")))
             .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, pal.sep));
+        if self.drop_hovered {
+            ui.ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("rc_caption_drop_hover")))
+                .rect_stroke(rect.shrink(1.0), 0, Stroke::new(2.0, pal.slider_fill), StrokeKind::Inside);
+        }
         self.bar_rect = Some(rect);
     }
 
@@ -2041,6 +2060,8 @@ impl ToolbarUi {
             (tr("全屏 / 退出全屏", "Toggle fullscreen"), hk_label(HotkeyAction::Fullscreen)),
             (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), hk_label(HotkeyAction::Release)),
             (tr("切换游戏鼠标", "Toggle game mouse"), hk_label(HotkeyAction::GameMouse)),
+            (tr("上一个标签页", "Previous tab"), hk_label(HotkeyAction::PrevTab)),
+            (tr("下一个标签页", "Next tab"), hk_label(HotkeyAction::NextTab)),
             (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
             (tr("退出远程会话", "Close remote session"), hk_label(HotkeyAction::Quit)),
             (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),
@@ -3137,6 +3158,16 @@ fn hsep(ui: &mut egui::Ui, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_hover_state_clears_after_drag_end() {
+        let mut toolbar = ToolbarUi::new(true);
+        assert!(!toolbar.drop_hovered);
+        toolbar.set_drop_hovered(true);
+        assert!(toolbar.drop_hovered);
+        toolbar.set_drop_hovered(false);
+        assert!(!toolbar.drop_hovered);
+    }
 
     #[test]
     fn dismiss_closes_tab_context_menu() {

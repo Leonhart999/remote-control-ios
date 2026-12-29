@@ -538,7 +538,7 @@ impl Settings {
         // computer's own, so it goes; paste the relay's code to use it.
         let mut given: Vec<Vec<RelayUrl>> = Vec::new();
         let mut hotkey_values = hotkeys::Action::ALL.map(|a| Ok(s.hotkeys.get(a)));
-        let mut game_mouse_set = false;
+        let mut hotkey_set = [false; hotkeys::Action::ALL.len()];
         let mut local_passthrough_raw: Option<String> = None;
         {
             let text = match std::fs::read_to_string(path) {
@@ -591,7 +591,7 @@ impl Settings {
                     }
                     Some((key, value)) if key.starts_with("hk_") => {
                         if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
-                            game_mouse_set |= action == hotkeys::Action::GameMouse;
+                            hotkey_set[action as usize] = true;
                             hotkey_values[action as usize] = hotkeys::Hotkeys::parse_value(value);
                         }
                     }
@@ -600,12 +600,19 @@ impl Settings {
                 }
             }
         }
-        let [a, b, c, d, e, mut game_mouse] = hotkey_values;
-        // An older profile may already use the new default for another action.
-        if !game_mouse_set && [a, b, c, d, e].contains(&game_mouse) {
-            game_mouse = Ok(None);
+        // An older profile may already use a newly added default for another action.
+        for idx in (hotkeys::Action::GameMouse as usize)..hotkeys::Action::ALL.len() {
+            if !hotkey_set[idx] && hotkey_values[..idx].contains(&hotkey_values[idx]) {
+                hotkey_values[idx] = Ok(None);
+            }
         }
-        let parsed = (|| hotkeys::Hotkeys::new([a?, b?, c?, d?, e?, game_mouse?]))();
+        let parsed = (|| -> std::result::Result<_, &'static str> {
+            let mut entries = [None; hotkeys::Action::ALL.len()];
+            for (entry, value) in entries.iter_mut().zip(hotkey_values) {
+                *entry = value?;
+            }
+            hotkeys::Hotkeys::new(entries)
+        })();
         match parsed {
             Ok(keys) => s.hotkeys = keys,
             Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),

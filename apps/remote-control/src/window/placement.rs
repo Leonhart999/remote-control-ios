@@ -180,6 +180,43 @@ fn rect_at_drop(point: POINT, size: (i32, i32), dpi: u32, work: RECT) -> RECT {
     clamp_rect_to_work_area(crate::gdi::rect(right - size.0, bottom - size.1, right, bottom), work)
 }
 
+/// Computes the initial outer rect for a newly detached window on the monitor
+/// under `cursor`, preserving the source window's logical outer size and grab
+/// offset across DPI boundaries.
+pub(crate) fn detach_window_rect(
+    source: HWND,
+    cursor: POINT,
+    grab_offset: POINT,
+    source_dpi: u32,
+) -> Option<RECT> {
+    unsafe {
+        let mut source_rect = RECT::default();
+        GetWindowRect(source, &mut source_rect).ok()?;
+        let src_dpi = source_dpi.max(1);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return None; }
+        let (mut target_dx, mut target_dy) = (src_dpi, src_dpi);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut target_dx, &mut target_dy);
+        let scale = |v: i32, dst_dpi: u32| -> i32 {
+            let num = v as i64 * dst_dpi as i64;
+            let half = src_dpi as i64 / 2;
+            let rounded = if num >= 0 { num + half } else { num - half };
+            (rounded / src_dpi as i64) as i32
+        };
+        let width = scale(source_rect.right - source_rect.left, target_dx);
+        let height = scale(source_rect.bottom - source_rect.top, target_dy);
+        let scaled_grab_x = scale(grab_offset.x, target_dx);
+        let scaled_grab_y = scale(grab_offset.y, target_dy);
+        let left = cursor.x.saturating_sub(scaled_grab_x);
+        let top = cursor.y.saturating_sub(scaled_grab_y);
+        Some(clamp_rect_to_work_area(
+            crate::gdi::rect(left, top, left.saturating_add(width), top.saturating_add(height)),
+            info.rcWork,
+        ))
+    }
+}
+
 fn display_drop_rect(pref: Option<WindowPref>, default_size: (i32, i32)) -> Option<RECT> {
     pinned_display()?;
     let point = parse_display_drop(&std::env::var("RC_DISPLAY_DROP").ok()?)?;

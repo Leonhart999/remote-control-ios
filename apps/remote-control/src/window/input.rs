@@ -144,10 +144,16 @@ pub(super) fn clear_router() {
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
     let can = locked && can_unlock;
-    crate::window::current_instance().input.remote_can_unlock.store(can, Ordering::Release);
+    let input = &crate::window::current_instance().input;
+    input.remote_locked.store(locked, Ordering::Release);
+    input.remote_can_unlock.store(can, Ordering::Release);
     if !can {
         super::close_unlock_dialog();
     }
+}
+
+pub fn remote_locked() -> bool {
+    crate::window::current_instance().input.remote_locked.load(Ordering::Acquire)
 }
 
 pub fn remote_can_unlock() -> bool {
@@ -865,6 +871,19 @@ pub(super) fn run_shortcut(action: Action) {
                 game_mouse::start_manual(false);
             }
         }
+        Action::PrevTab | Action::NextTab => {
+            let Some(strip) = super::tab_host::current_tab_strip() else { return };
+            if strip.tabs.len() < 2 { return; }
+            let Some(index) = strip.tabs.iter().position(|tab| tab.id == strip.active) else { return };
+            let next = if action == Action::PrevTab {
+                (index + strip.tabs.len() - 1) % strip.tabs.len()
+            } else {
+                (index + 1) % strip.tabs.len()
+            };
+            send(Msg::ReleaseAll);
+            clear_router();
+            super::tab_host::select_tab(strip.tabs[next].id);
+        }
         Action::Sas => send_sas(),
         Action::Quit => disconnect(),
     }
@@ -1257,6 +1276,7 @@ pub(crate) struct InputState {
     pub(crate) lock_keys: AtomicU8,
     pub(crate) gamepad_resync_epoch: AtomicU64,
     pub(crate) inject_loop_guard: AtomicUsize,
+    pub(crate) remote_locked: AtomicBool,
     pub(crate) remote_can_unlock: AtomicBool,
 }
 
@@ -1266,6 +1286,7 @@ impl InputState {
             lock_keys: AtomicU8::new(0),
             gamepad_resync_epoch: AtomicU64::new(0),
             inject_loop_guard: AtomicUsize::new(0),
+            remote_locked: AtomicBool::new(false),
             remote_can_unlock: AtomicBool::new(false),
         }
     }

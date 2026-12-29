@@ -12,6 +12,7 @@ use windows::{
         Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
                 TrackMouseEvent,
@@ -38,6 +39,20 @@ use crate::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_DISPLAY_RESTORED: u32 = WM_APP + 4;
 const WM_APP_FILES_SENT: u32 = WM_APP + 5;
+pub(crate) const WM_APP_TAB_PREVIEW: u32 = WM_APP + 65;
+
+/// Applies a transient insertion marker on the receiving window only. The
+/// marker is UI state and is never consulted by merge/reorder commit paths.
+pub(crate) fn set_tab_drop_preview(index: Option<usize>) {
+    let owner = with(|s| {
+        if s.merge_preview == index { return None; }
+        s.merge_preview = index;
+        Some(s.owner)
+    }).flatten();
+    if let Some(owner) = owner {
+        invalidate_caption(owner);
+    }
+}
 
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
@@ -452,6 +467,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             tab_viewport: TabViewport::default(),
             moving_single: false,
             tab_drag: None,
+            merge_preview: None,
             bar_hits: Vec::new(),
             pop_hwnd,
             tip_hwnd,
@@ -623,7 +639,7 @@ fn open_tab_context_menu(hwnd: HWND, session_id: crate::tabs::SessionId, client_
         .0 as u32;
         let _ = DestroyMenu(menu);
         match cmd {
-            1 => window::detach_tab(session_id, Some((pt.x, pt.y))),
+            1 => window::detach_tab(session_id, Some((pt, POINT::default(), GetDpiForWindow(hwnd)))),
             2 => window::close_session(session_id),
             n if n >= 3 => {
                 if let Some((target, _)) = targets.get((n - 3) as usize) {
@@ -752,6 +768,7 @@ pub(crate) fn scroll_tabs(wp: WPARAM, lp: LPARAM) -> bool {
 fn update_strip_drag(
     drag: &mut TabDragState, slots: &[(usize, crate::tabs::SessionId, RECT)], hwnd: HWND, bar: bool, p: POINT, sp: POINT,
 ) {
+    drag.last_screen = sp;
     let dy = (sp.y - drag.start_screen.y).abs();
     let thresh_y = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
     drag.active |= dy >= thresh_y
@@ -768,8 +785,53 @@ fn update_strip_drag(
         };
     } else {
         let detach_y = px(CAPTION + 16).max(thresh_y * 3);
-        drag.detached_zone = dy >= detach_y || p.y < -px(12) || p.y > px(CAPTION + 20);
+        let mut bounds = RECT::default();
+        let outside_caption = unsafe { GetClientRect(hwnd, &mut bounds) }.is_ok() && {
+            let h = if bar { bounds.bottom } else { px(CAPTION) };
+            let pad = px(12);
+            pointer_outside_caption(p, bounds, h, pad)
+        };
+        // A tab drag is detached as soon as the pointer leaves either edge of the
+        // title bar.  Checking only Y made a horizontal pull accidentally reorder.
+        drag.detached_zone = dy >= detach_y || outside_caption;
         drag.drop_index = drop_index_from_slots(slots, p.x);
+    }
+}
+
+pub(super) fn pointer_outside_caption(p: POINT, bounds: RECT, caption_h: i32, pad: i32) -> bool {
+    !gdi::inside(&rect(-pad, -pad, bounds.right + pad, caption_h + pad), p.x, p.y)
+}
+
+fn update_merge_preview(session_id: crate::tabs::SessionId, screen: POINT) {
+    let next = with(|s| {
+        let drag = s.tab_drag.as_ref()?;
+        if !drag.active || drag.display_id.is_some() { return Some(None); }
+        Some(window::find_merge_target(session_id, screen).map(|(_, hwnd, idx)| (hwnd, idx)))
+    }).flatten().flatten();
+    let changed = with(|s| {
+        let drag = s.tab_drag.as_mut()?;
+        let old = drag.merge_target.map(|hwnd| (hwnd, drag.merge_index));
+        if old.as_ref().map(|(hwnd, index)| (hwnd.0, *index))
+            == next.as_ref().map(|(hwnd, index)| (hwnd.0, *index)) {
+            return None;
+        }
+        drag.merge_target = next.map(|(hwnd, _)| hwnd);
+        drag.merge_index = next.and_then(|(_, index)| index);
+        Some((old.map(|(hwnd, _)| hwnd), next))
+    }).flatten();
+    let Some((old, new)) = changed else { return; };
+    if let Some(hwnd) = old && old != new.map(|(h, _)| h) {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(0)); }
+    }
+    if let Some((hwnd, index)) = new {
+        let value = index.unwrap_or(usize::MAX - 1);
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(value), LPARAM(0)); }
+    }
+}
+
+pub(super) fn clear_merge_preview(drag: &TabDragState) {
+    if let Some(hwnd) = drag.merge_target {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(0)); }
     }
 }
 
@@ -800,10 +862,20 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                 Some(prev != (drag.active, drag.detached_zone, drag.drop_index))
             }).flatten()?;
             if dirty { redraw(hwnd, bar); }
+            if let Some(session_id) = with(|s| s.tab_drag.as_ref().map(|drag| drag.session_id)).flatten() {
+                update_merge_preview(session_id, screen_point(p));
+            }
+            if with(|s| s.tab_drag.as_ref().is_some_and(|drag| drag.active)).unwrap_or(false) {
+                let bar_hwnd = toolbar();
+                if !bar_hwnd.is_invalid() {
+                    sync_ui(bar_hwnd, SyncDirty::MOVE_ONLY);
+                }
+            }
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE | super::WM_NCMOUSELEAVE if with(|s| s.tab_drag.is_some()).unwrap_or(false) => Some(LRESULT(0)),
         WM_LBUTTONDOWN => {
+            let p = point();
             let k = client_at();
             let press = with(|s| {
                 s.press_hot(k);
@@ -819,8 +891,14 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     }
                     _ => return None,
                 };
+                let grab_offset = s.tab_slots.iter()
+                    .find(|(_, sid, _)| *sid == session_id)
+                    .map(|(_, _, r)| POINT { x: p.x - r.left, y: p.y - r.top })
+                    .unwrap_or_default();
                 Some((s.owner, TabDragState {
-                    session_id, display_id, start_screen: screen_point(point()),
+                    session_id, display_id, start_screen: screen_point(p),
+                    last_screen: screen_point(p), grab_offset,
+                    merge_target: None, merge_index: None,
                     active: false, detached_zone: false, drop_index,
                 }))
             }).flatten();
@@ -850,12 +928,19 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     (drag, from)
                 });
                 (s.take_click(k), drag)
-            }).unwrap_or_default();
+                }).unwrap_or_default();
+            if let Some((drag, _)) = &drag { clear_merge_preview(drag); }
             // WM_CAPTURECHANGED is synchronous. Clear the press and release the borrow first.
             if drag.is_some() && unsafe { GetCapture() == hwnd } {
                 unsafe { let _ = ReleaseCapture(); }
             }
             redraw(hwnd, bar);
+            if drag.is_some() && !bar {
+                let bar_hwnd = toolbar();
+                if !bar_hwnd.is_invalid() {
+                    sync_ui(bar_hwnd, SyncDirty::MOVE_ONLY);
+                }
+            }
             if let Some((drag, from)) = drag
                 && drag.active
             {
@@ -863,10 +948,13 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     if drag.detached_zone {
                         window::detach_tab_monitor(drag.session_id, &display_id, (sp.x, sp.y));
                     }
-                } else if let Some((target_win, drop_idx)) = window::find_merge_target(drag.session_id, sp) {
+                } else if let Some((target_win, _, drop_idx)) = window::find_merge_target(drag.session_id, sp) {
                     window::merge_tab(drag.session_id, target_win, drop_idx);
                 } else if drag.detached_zone {
-                    window::detach_tab(drag.session_id, Some((sp.x, sp.y)));
+                    window::detach_tab(
+                        drag.session_id,
+                        Some((sp, drag.grab_offset, unsafe { GetDpiForWindow(hwnd) })),
+                    );
                 } else if let (Some(win_id), Some(from)) = (window::current_host_window_id(), from) {
                     let raw = drag.drop_index;
                     let to = if raw > from { raw - 1 } else { raw };
@@ -921,7 +1009,9 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             let (target, full) = with(|s| {
                 if msg == WM_CANCELMODE { s.moving_single = false; }
-                let had = s.tab_drag.take().is_some();
+                let drag = s.tab_drag.take();
+                if let Some(drag) = &drag { clear_merge_preview(drag); }
+                let had = drag.is_some();
                 if !had { return None; }
                 s.press_hot(None);
                 s.hover = None;
@@ -931,6 +1021,12 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                 unsafe { let _ = ReleaseCapture(); }
             }
             redraw(target, full);
+            if !full {
+                let bar_hwnd = toolbar();
+                if !bar_hwnd.is_invalid() {
+                    sync_ui(bar_hwnd, SyncDirty::MOVE_ONLY);
+                }
+            }
             Some(LRESULT(0))
         }
         _ => None,
@@ -992,7 +1088,7 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 if window::detached() {
                     window::propose_display_dock(hwnd, pt);
                 } else if let Some((session, 1)) = window::current_tab_group()
-                    && let Some((target, index)) = window::find_merge_target(session, pt)
+                    && let Some((target, _, index)) = window::find_merge_target(session, pt)
                 {
                     window::merge_tab(session, target, index);
                 }
@@ -1711,6 +1807,9 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                if let Some(drag) = with(|s| s.tab_drag.take()).flatten() {
+                    clear_merge_preview(&drag);
+                }
                 if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
                     for h in [pop, tip, tab] {
                         if !h.0.is_null() {
@@ -2038,7 +2137,10 @@ unsafe fn tab_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_NCHITTEST => {
+                let drag_card = with(|s| s.tab_drag.as_ref().is_some_and(|drag| drag.active)).unwrap_or(false);
+                LRESULT(if drag_card { HTTRANSPARENT as isize } else { HTCLIENT as isize })
+            },
             WM_SETCURSOR => {
                 let dragging = with(|s| s.tab_dragging).unwrap_or(false);
                 let cur = if dragging { IDC_SIZEWE } else { IDC_HAND };
