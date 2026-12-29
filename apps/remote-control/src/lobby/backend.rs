@@ -1158,6 +1158,15 @@ fn windows_autostart_want(installed_here: &Result<Option<bool>>, boot: Option<bo
 
 impl Sh {
     fn changed(&self) {
+        #[cfg(not(target_os = "macos"))]
+        if !PREVIEW {
+            let (hosting, service, online) = {
+                let snap = self.snap.lock().unwrap();
+                let online = !snap.me.is_empty() && self.trouble.lock().unwrap().is_none();
+                (snap.hosting.clone(), snap.service, online)
+            };
+            super::tray::sync_status(hosting, service, online);
+        }
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
             f();
         }

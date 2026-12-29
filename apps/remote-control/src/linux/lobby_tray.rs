@@ -6,7 +6,7 @@
 
 use std::{
     cell::Cell,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -29,6 +29,7 @@ fn lobby_pipe(profile: u64) -> String {
     format!("rc-l-{profile:016x}")
 }
 
+static KEY_PATH: OnceLock<PathBuf> = OnceLock::new();
 static DRAWABLE: AtomicBool = AtomicBool::new(false);
 static NOTIFYING: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -36,7 +37,89 @@ static WANT_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 struct Handlers {
     shown: Box<dyn Fn() + Send + Sync>,
+    disconnect: Box<dyn Fn() + Send + Sync>,
     quit: Box<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrayStatus {
+    hosting: Option<String>,
+    online: bool,
+    en: bool,
+}
+
+static STATUS: Mutex<TrayStatus> = Mutex::new(TrayStatus {
+    hosting: None,
+    online: false,
+    en: false,
+});
+
+fn peer_label(name: &str) -> String {
+    let mut chars = name.trim().chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut short: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+fn tray_tooltip(hosting: Option<&str>, online: bool, en: bool) -> String {
+    if let Some(name) = hosting {
+        let name = peer_label(name);
+        let active = if en { "Remote control active" } else { "正在被远程控制" };
+        return if name.is_empty() { active.into() } else { format!("{active} · {name}") };
+    }
+    match (online, en) {
+        (true, true) => "Remote Control · Online".into(),
+        (true, false) => "Remote Control · 在线".into(),
+        (false, true) => "Remote Control · Offline".into(),
+        (false, false) => "Remote Control · 离线".into(),
+    }
+}
+
+fn disconnect_label(name: &str, en: bool) -> String {
+    let name = peer_label(name);
+    let label = if en { "Disconnect" } else { "断开控制" };
+    if name.is_empty() {
+        label.into()
+    } else if en {
+        format!("{label} ({name})")
+    } else {
+        format!("{label}（{name}）")
+    }
+}
+
+fn open_received_folder() {
+    let key = KEY_PATH.get().cloned();
+    let _ = std::thread::Builder::new().name("tray-open-received".into()).spawn(move || {
+        if let Err(e) = crate::files::open_host_transfer_dir(false, key.as_deref()) {
+            crate::log!("tray: open received folder: {e:#}");
+        }
+    });
+}
+
+pub(super) fn sync_status(hosting: Option<String>, _service: bool, online: bool) {
+    let next = TrayStatus {
+        hosting,
+        online,
+        en: crate::i18n::is_en(),
+    };
+    {
+        let mut cur = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == next {
+            return;
+        }
+        *cur = next.clone();
+    }
+    if let Some(handle) = TRAY_HANDLE.lock().unwrap().clone() {
+        handle.update(move |tray| {
+            tray.hosting = next.hosting;
+            tray.online = next.online;
+        });
+    }
 }
 
 static HANDLERS: OnceLock<Handlers> = OnceLock::new();
@@ -120,6 +203,8 @@ fn tray_icon_pixmaps() -> &'static [ksni::Icon] {
 
 struct LinuxTray {
     watcher_online: Cell<bool>,
+    hosting: Option<String>,
+    online: bool,
 }
 
 impl ksni::Tray for LinuxTray {
@@ -133,7 +218,7 @@ impl ksni::Tray for LinuxTray {
         tray_icon_pixmaps().to_vec()
     }
     fn title(&self) -> String {
-        tr("远程控制", "Remote Control").into()
+        tray_tooltip(self.hosting.as_deref(), self.online, crate::i18n::is_en())
     }
     fn activate(&mut self, _: i32, _: i32) {
         show();
@@ -148,14 +233,43 @@ impl ksni::Tray for LinuxTray {
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        vec![
+        let en = crate::i18n::is_en();
+        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        if let Some(name) = self.hosting.as_deref() {
+            items.push(
+                StandardItem {
+                    label: disconnect_label(name, en),
+                    activate: Box::new(|_: &mut Self| {
+                        std::thread::spawn(|| {
+                            if let Some(hs) = HANDLERS.get() {
+                                (hs.disconnect)();
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(ksni::MenuItem::Separator);
+        }
+        items.push(
             StandardItem {
                 label: tr("打开 Remote Control", "Open Remote Control").into(),
                 activate: Box::new(|_: &mut Self| show()),
                 ..Default::default()
             }
             .into(),
-            ksni::MenuItem::Separator,
+        );
+        items.push(
+            StandardItem {
+                label: tr("打开接收文件夹", "Open received files folder").into(),
+                activate: Box::new(|_: &mut Self| open_received_folder()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(ksni::MenuItem::Separator);
+        items.push(
             StandardItem {
                 label: tr("退出", "Quit").into(),
                 activate: Box::new(|_: &mut Self| {
@@ -164,7 +278,8 @@ impl ksni::Tray for LinuxTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        items
     }
 }
 
@@ -275,9 +390,19 @@ pub fn open_running(key: &Path) -> bool {
     crate::pipe::call(&lobby_pipe(profile_id(key)), "show", Duration::from_millis(500)).is_ok_and(|a| a == "ok")
 }
 
-pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit_fn: impl Fn() + Send + Sync + 'static) {
+pub fn spawn(
+    key: &Path,
+    shown: impl Fn() + Send + Sync + 'static,
+    disconnect: impl Fn() + Send + Sync + 'static,
+    quit_fn: impl Fn() + Send + Sync + 'static,
+) {
     let profile = profile_id(key);
-    let _ = HANDLERS.set(Handlers { shown: Box::new(shown), quit: Box::new(quit_fn) });
+    let _ = KEY_PATH.set(key.to_path_buf());
+    let _ = HANDLERS.set(Handlers {
+        shown: Box::new(shown),
+        disconnect: Box::new(disconnect),
+        quit: Box::new(quit_fn),
+    });
     let _ = std::thread::Builder::new().name("lobby-show".into()).spawn(move || {
         let r = crate::pipe::serve(&lobby_pipe(profile), crate::pipe::Access::Owner, |req| {
             if QUITTING.load(Ordering::SeqCst) {
@@ -297,7 +422,14 @@ pub(crate) fn install() {
     if HANDLERS.get().is_none() || TRAY_HANDLE.lock().unwrap().is_some() {
         return;
     }
-    match (LinuxTray { watcher_online: Cell::new(true) }).spawn() {
+    let initial = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match (LinuxTray {
+        watcher_online: Cell::new(true),
+        hosting: initial.hosting,
+        online: initial.online,
+    })
+    .spawn()
+    {
         Ok(handle) => {
             *TRAY_HANDLE.lock().unwrap() = Some(handle);
         }

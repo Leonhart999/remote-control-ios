@@ -2,7 +2,7 @@
 //! click opens the window, the menu opens it or quits. Closing the window
 //! only hides it. A second lobby started asks this one to show its window.
 
-use std::{cell::Cell, path::Path, sync::{
+use std::{cell::Cell, path::{Path, PathBuf}, sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicIsize, Ordering},
 }};
@@ -39,10 +39,14 @@ const WM_OPEN: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_RESTORE: usize = 3;
+const CMD_DISCONNECT: usize = 4;
+const CMD_OPEN_RECEIVED: usize = 5;
+const CMD_OPEN_APP_DIR: usize = 6;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
 const WM_TRAY_FILES: u32 = WM_APP + 6;
+const WM_TRAY_STATUS: u32 = WM_APP + 7;
 // Read by viewers spawned while the group is hidden.
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
@@ -141,10 +145,26 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 struct Handlers {
     shown: Box<dyn Fn() + Send + Sync>,
+    disconnect: Box<dyn Fn() + Send + Sync>,
     quit: Box<dyn Fn() + Send + Sync>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrayStatus {
+    hosting: Option<String>,
+    service: bool,
+    online: bool,
+    en: bool,
+}
+
+static KEY_PATH: OnceLock<PathBuf> = OnceLock::new();
 static HANDLERS: OnceLock<Handlers> = OnceLock::new();
+static STATUS: Mutex<TrayStatus> = Mutex::new(TrayStatus {
+    hosting: None,
+    service: false,
+    online: false,
+    en: false,
+});
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static HOST_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static PENDING_FILE_NOTIFY: Mutex<Option<(String, String, std::path::PathBuf)>> = Mutex::new(None);
@@ -239,21 +259,110 @@ fn post_balloon(msg: u32) {
     }
 }
 
+fn write_utf16_trunc(dst: &mut [u16], s: &str) {
+    let max = dst.len().saturating_sub(1);
+    let mut n = 0;
+    for unit in s.encode_utf16().take(max) {
+        dst[n] = unit;
+        n += 1;
+    }
+    if n > 0 && (0xD800..=0xDBFF).contains(&dst[n - 1]) {
+        dst[n - 1] = 0;
+    }
+}
+
+fn peer_label(name: &str) -> String {
+    let mut chars = name.trim().chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut short: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+fn tray_tooltip(status: &TrayStatus) -> String {
+    if let Some(name) = status.hosting.as_deref() {
+        let name = peer_label(name);
+        let active = if status.en { "Remote control active" } else { "正在被远程控制" };
+        return if name.is_empty() { active.into() } else { format!("{active} · {name}") };
+    }
+    match (status.online, status.service, status.en) {
+        (true, true, true) => "Remote Control · Online (service)".into(),
+        (true, true, false) => "Remote Control · 在线（后台服务）".into(),
+        (true, false, true) => "Remote Control · Online".into(),
+        (true, false, false) => "Remote Control · 在线".into(),
+        (false, _, true) => "Remote Control · Offline".into(),
+        (false, _, false) => "Remote Control · 离线".into(),
+    }
+}
+
+fn disconnect_label(name: &str, en: bool) -> String {
+    let name = peer_label(name);
+    let label = if en { "Disconnect" } else { "断开控制" };
+    if name.is_empty() {
+        label.into()
+    } else if en {
+        format!("{label} ({name})")
+    } else {
+        format!("{label}（{name}）")
+    }
+}
+
+fn quit_label(service: bool, en: bool) -> &'static str {
+    match (service, en) {
+        (true, true) => "Quit (stop service)",
+        (true, false) => "退出（停止后台服务）",
+        (false, true) => "Quit",
+        (false, false) => "退出",
+    }
+}
+
+pub(super) fn sync_status(hosting: Option<String>, service: bool, online: bool) {
+    let next = TrayStatus {
+        hosting,
+        service,
+        online,
+        en: crate::i18n::is_en(),
+    };
+    {
+        let mut cur = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == next {
+            return;
+        }
+        *cur = next;
+    }
+    post_balloon(WM_TRAY_STATUS);
+}
+
+fn open_received_folder() {
+    let key = KEY_PATH.get().cloned();
+    let _ = std::thread::Builder::new().name("tray-open-received".into()).spawn(move || {
+        if let Err(e) = crate::files::open_host_transfer_dir(false, key.as_deref()) {
+            crate::log!("tray: open received folder: {e:#}");
+        }
+    });
+}
+
+fn open_app_folder() {
+    let _ = std::thread::Builder::new().name("tray-open-app".into()).spawn(|| match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(e) = crate::files::open_containing_folder(&exe) {
+                crate::log!("tray: open app folder: {e:#}");
+            }
+        }
+        Err(e) => crate::log!("tray: resolve current_exe: {e}"),
+    });
+}
+
 fn notify(hwnd: HWND, title: &str, message: &str) {
     let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
-    for (dst, s) in [(&mut nid.szInfoTitle[..], title), (&mut nid.szInfo[..], message)] {
-        let max = dst.len().saturating_sub(1);
-        let mut n = 0;
-        for unit in s.encode_utf16().take(max) {
-            dst[n] = unit;
-            n += 1;
-        }
-        if n > 0 && (0xD800..=0xDBFF).contains(&dst[n - 1]) {
-            dst[n - 1] = 0;
-        }
-    }
+    write_utf16_trunc(&mut nid.szInfoTitle[..], title);
+    write_utf16_trunc(&mut nid.szInfo[..], message);
     if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
         crate::log!("tray: notification unavailable");
     }
@@ -309,9 +418,19 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(icon.0);
         }
     }
-    let tip: Vec<u16> = "Remote Control".encode_utf16().collect();
-    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    write_utf16_trunc(&mut nid.szTip[..], &tray_tooltip(&status));
     nid
+}
+
+fn update_tip(hwnd: HWND) {
+    let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut nid = notify_data(hwnd);
+    nid.uFlags = NIF_TIP;
+    write_utf16_trunc(&mut nid.szTip[..], &tray_tooltip(&status));
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+        crate::log!("tray: tooltip update failed");
+    }
 }
 
 fn icon_change(present: bool, hidden: bool, quitting: bool) -> Option<NOTIFY_ICON_MESSAGE> {
@@ -332,17 +451,34 @@ fn update_icon(hwnd: HWND, present: bool) {
 }
 
 fn menu(hwnd: HWND) {
+    let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let en = crate::i18n::is_en();
+    let boss_hidden = BOSS.with(|boss| boss.get().is_some());
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
-        let quit_label = HSTRING::from(crate::i18n::tr("退出", "Quit"));
-        let _ = AppendMenuW(m, MF_STRING, CMD_OPEN, &open_label);
-        if BOSS.with(|boss| boss.get().is_some()) {
+        let mut has_top = false;
+        if let Some(name) = status.hosting.as_deref() {
+            let label = HSTRING::from(disconnect_label(name, en));
+            let _ = AppendMenuW(m, MF_STRING, CMD_DISCONNECT, &label);
+            has_top = true;
+        }
+        if boss_hidden {
             let label = HSTRING::from(crate::i18n::tr("恢复隐藏窗口", "Restore hidden windows"));
             let _ = AppendMenuW(m, MF_STRING, CMD_RESTORE, &label);
+            has_top = true;
         }
+        if has_top {
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        }
+        let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
+        let received_label = HSTRING::from(crate::i18n::tr("打开接收文件夹", "Open received files folder"));
+        let app_dir_label = HSTRING::from(crate::i18n::tr("打开程序所在文件夹", "Open app folder"));
+        let quit_text = HSTRING::from(quit_label(status.service, en));
+        let _ = AppendMenuW(m, MF_STRING, CMD_OPEN, &open_label);
+        let _ = AppendMenuW(m, MF_STRING, CMD_OPEN_RECEIVED, &received_label);
+        let _ = AppendMenuW(m, MF_STRING, CMD_OPEN_APP_DIR, &app_dir_label);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, &quit_label);
+        let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, &quit_text);
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // Without this the menu stays open when clicking elsewhere.
@@ -369,6 +505,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 notify(hwnd, &title, &body);
             }
         }
+        WM_TRAY_STATUS if tray_visible() => update_tip(hwnd),
         WM_TRAY => match (lp.0 & 0xffff) as u32 {
             WM_LBUTTONUP if tray_visible() => show(),
             NIN_BALLOONUSERCLICK if tray_visible() => {
@@ -409,6 +546,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_COMMAND if wp.0 & 0xffff == CMD_OPEN => show(),
         WM_COMMAND if wp.0 & 0xffff == CMD_RESTORE => set_boss_hidden(false),
+        WM_COMMAND if wp.0 & 0xffff == CMD_DISCONNECT => {
+            if HANDLERS.get().is_some() {
+                let _ = std::thread::Builder::new().name("tray-disconnect".into()).spawn(|| {
+                    if let Some(hs) = HANDLERS.get() {
+                        (hs.disconnect)();
+                    }
+                });
+            }
+        }
+        WM_COMMAND if wp.0 & 0xffff == CMD_OPEN_RECEIVED => open_received_folder(),
+        WM_COMMAND if wp.0 & 0xffff == CMD_OPEN_APP_DIR => open_app_folder(),
         WM_COMMAND if wp.0 & 0xffff == CMD_QUIT => {
             if !QUITTING.swap(true, Ordering::SeqCst) {
                 set_boss_hidden(false);
@@ -441,11 +589,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 /// Puts the icon up, on a thread of its own. `shown`: the window was shown
-/// from the icon (or by a second lobby); `quit`: 退出 in the menu.
-pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn() + Send + Sync + 'static) {
+/// from the icon (or by a second lobby); `disconnect`: 断开控制; `quit`: 退出 in the menu.
+pub fn spawn(
+    key: &Path,
+    shown: impl Fn() + Send + Sync + 'static,
+    disconnect: impl Fn() + Send + Sync + 'static,
+    quit: impl Fn() + Send + Sync + 'static,
+) {
     let _ = PROFILE.set(win::profile_hash(key));
+    let _ = KEY_PATH.set(key.to_path_buf());
     let boss_key = Hotkeys::load_for_key(key).get(Action::Boss);
-    let _ = HANDLERS.set(Handlers { shown: Box::new(shown), quit: Box::new(quit) });
+    let _ = HANDLERS.set(Handlers {
+        shown: Box::new(shown),
+        disconnect: Box::new(disconnect),
+        quit: Box::new(quit),
+    });
     std::thread::Builder::new()
         .name("tray".into())
         .spawn(move || unsafe {
@@ -492,4 +650,34 @@ fn tray_icon_changes_only_on_visibility_edges() {
     assert_eq!(icon_change(true, false, false), None); // WM_OPEN while visible
     assert_eq!(icon_change(false, true, false), None); // Explorer restarted while hidden
     assert_eq!(icon_change(false, false, true), None); // CMD_QUIT clears boss mode
+}
+
+#[test]
+fn tray_labels_and_tooltips_reflect_status_and_sanitize_peer_names() {
+    assert_eq!(
+        tray_tooltip(&TrayStatus { hosting: None, service: false, online: false, en: false }),
+        "Remote Control · 离线"
+    );
+    assert_eq!(
+        tray_tooltip(&TrayStatus { hosting: None, service: false, online: true, en: false }),
+        "Remote Control · 在线"
+    );
+    assert_eq!(
+        tray_tooltip(&TrayStatus { hosting: None, service: true, online: true, en: false }),
+        "Remote Control · 在线（后台服务）"
+    );
+    assert_eq!(
+        tray_tooltip(&TrayStatus { hosting: Some("Jo\n\u{202e}hn".into()), service: true, online: true, en: false }),
+        "正在被远程控制 · John"
+    );
+    assert_eq!(
+        tray_tooltip(&TrayStatus { hosting: Some("  ".into()), service: false, online: true, en: true }),
+        "Remote control active"
+    );
+    assert_eq!(disconnect_label("Mac", false), "断开控制（Mac）");
+    assert_eq!(disconnect_label("Mac", true), "Disconnect (Mac)");
+    assert_eq!(disconnect_label("", false), "断开控制");
+    assert_eq!(quit_label(false, false), "退出");
+    assert_eq!(quit_label(true, false), "退出（停止后台服务）");
+    assert_eq!(quit_label(true, true), "Quit (stop service)");
 }

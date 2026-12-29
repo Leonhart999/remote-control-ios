@@ -482,8 +482,13 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     // No tray icon in the preview: the real lobby finds its window by the
     // tray's class. Closing the preview's window quits it.
     if !backend::PREVIEW {
-        let (shown, quit) = (b.clone(), b.clone());
-        tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
+        let (shown, disconnect, quit) = (b.clone(), b.clone(), b.clone());
+        tray::spawn(
+            &key,
+            move || shown.set_visible(true),
+            move || disconnect.act("disconnect"),
+            move || quit.quit(),
+        );
     }
     // Closing the window (or Windows ending the session) ends the
     // sessions this computer hosts, with a reason.

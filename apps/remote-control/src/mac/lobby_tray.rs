@@ -48,6 +48,7 @@ fn lobby_pipe(profile: u64) -> String {
 }
 
 static PROFILE: OnceLock<u64> = OnceLock::new();
+static KEY_PATH: OnceLock<PathBuf> = OnceLock::new();
 static DRAWABLE: AtomicBool = AtomicBool::new(false);
 static NOTIFYING: AtomicBool = AtomicBool::new(false);
 // The lobby's main thread owns the toggle; control-socket and notification
@@ -58,8 +59,20 @@ pub(super) fn group_minimized() -> bool {
     GROUP_MINIMIZED.load(Ordering::Acquire)
 }
 
+fn refresh_restore_item() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let hidden = !group_minimized();
+        ITEM.with(|slot| {
+            if let Some(ui) = slot.borrow().as_ref() {
+                ui.restore.setHidden(hidden);
+            }
+        });
+    });
+}
+
 pub(super) fn viewer_restored() {
     GROUP_MINIMIZED.store(false, Ordering::Release);
+    refresh_restore_item();
 }
 
 pub(super) fn set_drawable(drawable: bool) {
@@ -177,9 +190,15 @@ pub fn open_running(key: &Path) -> bool {
 
 /// Answers other lobbies, and keeps the handlers for the menu bar item
 /// (`install`, on the main thread, once the window host runs).
-pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn() + Send + Sync + 'static) {
+pub fn spawn(
+    key: &Path,
+    shown: impl Fn() + Send + Sync + 'static,
+    _disconnect: impl Fn() + Send + Sync + 'static,
+    quit: impl Fn() + Send + Sync + 'static,
+) {
     let profile = profile_id(key);
     let _ = PROFILE.set(profile);
+    let _ = KEY_PATH.set(key.to_path_buf());
     let _ = START_KEY.set(Hotkeys::load_for_key(key).get(Action::Boss));
     let _ = HANDLERS.set(Handlers { shown: Box::new(shown), quit: Box::new(quit) });
     let _ = std::thread::Builder::new().name("lobby-show".into()).spawn(move || {
@@ -211,6 +230,16 @@ define_class!(
         #[unsafe(method(openLobby:))]
         fn open_lobby(&self, _sender: Option<&AnyObject>) {
             show();
+        }
+
+        #[unsafe(method(openReceivedFolder:))]
+        fn open_received_folder(&self, _sender: Option<&AnyObject>) {
+            let key = KEY_PATH.get().cloned();
+            let _ = std::thread::Builder::new().name("tray-open-received".into()).spawn(move || {
+                if let Err(e) = crate::files::open_host_transfer_dir(false, key.as_deref()) {
+                    crate::log!("tray: open received folder: {e:#}");
+                }
+            });
         }
 
         #[unsafe(method(restoreWindows:))]
@@ -246,6 +275,7 @@ struct Item {
     item: Retained<NSStatusItem>,
     target: Retained<Target>,
     menu: Retained<NSMenu>,
+    restore: Retained<NSMenuItem>,
     stop: Option<Retained<NSMenuItem>>,
 }
 
@@ -400,11 +430,14 @@ pub(crate) fn install(mtm: MainThreadMarker) {
         it
     };
     menu.addItem(&entry(tr("打开 Remote Control", "Open Remote Control"), sel!(openLobby:), ""));
-    menu.addItem(&entry(tr("恢复最小化窗口", "Restore minimized windows"), sel!(restoreWindows:), ""));
+    menu.addItem(&entry(tr("打开接收文件夹", "Open received files folder"), sel!(openReceivedFolder:), ""));
+    let restore = entry(tr("恢复最小化窗口", "Restore minimized windows"), sel!(restoreWindows:), "");
+    restore.setHidden(!group_minimized());
+    menu.addItem(&restore);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&entry(tr("退出 Remote Control", "Quit Remote Control"), sel!(quitLobby:), "q"));
     item.setMenu(Some(&menu));
-    ITEM.with(|i| *i.borrow_mut() = Some(Item { item, target, menu, stop: None }));
+    ITEM.with(|i| *i.borrow_mut() = Some(Item { item, target, menu, restore, stop: None }));
     refresh_indicator(mtm);
     if let Err(e) = set_boss_key(START_KEY.get().copied().flatten()) {
         crate::log!("lobby: global shortcut unavailable: {e:#}");
@@ -712,6 +745,7 @@ pub(super) fn reload_hotkeys() {
 
 pub(super) fn set_group_minimized(minimize: bool) {
     GROUP_MINIMIZED.store(minimize, Ordering::Release);
+    refresh_restore_item();
     notify_viewers(if minimize { b"boss-set\t1" } else { b"boss-set\t0" });
 }
 
