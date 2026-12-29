@@ -694,22 +694,9 @@ fn serve_target(
     let mut last_key_req: Option<Instant> = None;
     let mut pending_present = false;
     const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
-    const MINIMIZE_THROTTLE_FPS: u8 = 5;
     let mut was_minimized = false;
     let mut minimized_since: Option<Instant> = None;
-    struct Throttle<'a> {
-        session: &'a Shared,
-        active: bool,
-    }
-    impl Drop for Throttle<'_> {
-        fn drop(&mut self) {
-            if self.active {
-                let _ = self.session.ctrl.send(Msg::Throttle { fps: 0 });
-            }
-        }
-    }
-    let mut throttle = Throttle { session: sh, active: false };
-    let mut was_reconnecting = false;
+
     let detached = window::detached();
     let current_epoch = || if detached { local().picture_epoch.load(Ordering::Acquire) } else { 0 };
     let mut epoch = if owner.is_some() { current_epoch() } else { 0 };
@@ -718,7 +705,6 @@ fn serve_target(
     let mut more = Vec::new();
 
     if owner.is_some() && frames.tab_visible() {
-        send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None));
         maybe_request_key(sh, &mut last_key_req, Instant::now());
         frames.wake();
     }
@@ -838,7 +824,6 @@ fn serve_target(
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
         let minimized = is_minimized(hwnd);
         let restored = was_minimized && !minimized && last.is_some();
         if restored {
@@ -848,28 +833,22 @@ fn serve_target(
         if minimized {
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
-            if !throttle.active && since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
-                throttle.active = true;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
-            } else if throttle.active && was_reconnecting && !reconnecting {
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
+            if since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
+                sh.throttle.set_window_minimized(true);
             }
         } else {
             minimized_since = None;
-            if throttle.active {
-                throttle.active = false;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: 0 });
-            }
+            sh.throttle.set_window_minimized(false);
         }
-        was_reconnecting = reconnecting;
-        let wait = if minimized && !throttle.active {
+
+        let wait = if minimized && !sh.throttle.tab_away() {
             minimized_since
                 .map_or(Duration::from_millis(200), |s| {
                     MINIMIZE_THROTTLE_AFTER
                         .saturating_sub(s.elapsed())
                         .min(Duration::from_millis(200))
                 })
-        } else if minimized || throttle.active {
+        } else if minimized || sh.throttle.tab_away() {
             Duration::from_millis(200)
         } else if restored && pending_present {
             Duration::ZERO

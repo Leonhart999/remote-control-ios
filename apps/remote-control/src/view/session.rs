@@ -360,6 +360,7 @@ pub(super) fn run_connected(
     }
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
+        throttle: ThrottleArbiter::new(ctrl_tx.clone()),
         caps,
         active_conn: Mutex::new(conn.clone()),
         active_ep: Mutex::new(route.lease.clone()),
@@ -422,6 +423,9 @@ pub(super) fn run_connected(
             .map(|(view, _)| FrameQueue::with_visibility(view.tab_visible_flag()))
             .unwrap_or_default(),
     );
+    let (tab_visible_tx, tab_visible_rx) = watch::channel(frames.tab_visible());
+    frames.attach_visibility_watch(tab_visible_tx);
+    spawn_tab_visibility_watch(rt.handle(), sh.clone(), tab_visible_rx);
     let counters = Arc::new(Mutex::new(RxCounters::default()));
     let sim = make_sim(a);
     if let Some(s) = &sim {
@@ -551,6 +555,7 @@ pub(super) fn run_connected(
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.clone(), conn_ctrl_rx)));
+                    sh.throttle.replay();
                     dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                     if primary && !a.view_only && !crate::quality::clipboard_sync() {
                         let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });
@@ -643,6 +648,8 @@ pub(super) fn run_connected(
         let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
         (state, hwnd, None)
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _ = window::current_instance().frames.set(frames.clone());
     if primary && !a.view_only {
         #[cfg(windows)]
         let gamepad = crate::gamepad::GamepadViewer::start_with_window(ctrl_tx.clone(), wstate.focused.clone(),
@@ -1117,6 +1124,7 @@ pub(super) fn run_connected(
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys.clone(), conn_ctrl_rx)));
+                sh.throttle.replay();
                 dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                 if primary && !view_only && !crate::quality::clipboard_sync() {
                     let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });

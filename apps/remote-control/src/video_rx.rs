@@ -9,7 +9,7 @@ use iroh::endpoint::Connection;
 pub use rc_proto::reorder::Delivered;
 pub use rc_viewer::video_rx::FramePush;
 use rc_viewer::video_rx::{self, Sample};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::proto::Msg;
 
@@ -45,6 +45,7 @@ pub struct FrameQueue {
     inner: Mutex<FrameQueueState>,
     cv: std::sync::Condvar,
     tab_visible: Arc<AtomicBool>,
+    visibility: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl Default for FrameQueue {
@@ -70,11 +71,29 @@ impl FrameQueue {
             inner: Mutex::default(),
             cv: std::sync::Condvar::new(),
             tab_visible,
+            visibility: Mutex::default(),
         }
+    }
+
+    /// Attach the session's visibility watcher. Visibility changes are sent from
+    /// the same edge that wakes the decode queue, so background throttling does
+    /// not need a polling loop.
+    pub fn attach_visibility_watch(&self, tx: watch::Sender<bool>) {
+        let mut slot = self.visibility.lock().unwrap();
+        tx.send_replace(self.tab_visible());
+        *slot = Some(tx);
     }
 
     pub fn tab_visible(&self) -> bool {
         self.tab_visible.load(Ordering::Acquire)
+    }
+
+    pub fn set_tab_visible(&self, visible: bool) {
+        self.tab_visible.store(visible, Ordering::Release);
+        if let Some(tx) = self.visibility.lock().unwrap().as_ref() {
+            tx.send_replace(visible);
+        }
+        self.cv.notify_all();
     }
 
     pub fn clear_for_tab_switch(&self) {

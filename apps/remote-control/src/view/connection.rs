@@ -647,9 +647,11 @@ fn run_core(
     #[cfg(windows)]
     let rt: &tokio::runtime::Runtime = rt_source.as_ref().map_or_else(|| owned_rt.as_ref().unwrap(), |s| s.runtime());
     #[cfg(unix)]
-    let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    #[cfg(unix)]
-    let rt: &tokio::runtime::Runtime = &owned_rt;
+    let rt: &tokio::runtime::Runtime = {
+        static UNIX_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        UNIX_RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().expect("shared viewer runtime"))
+    };
     #[cfg(unix)]
     let (hosted_creds, t_start, early) = match hosted {
         Some((secret, proof, click, early)) => (Some((secret, proof)), click, Some(early)),

@@ -50,6 +50,8 @@ pub(super) struct TabWindow {
     pub(super) toolbar_hwnd: HWND,
     pub(super) ui: Rc<ViewerUiCtx>,
     pub(super) render_host: Option<Arc<crate::view::decode::RenderHost>>,
+    hevc_hint: Option<u8>,
+    gpu_cache: Option<crate::view::ViewerGpuCache>,
 }
 
 enum UiCommand {
@@ -381,11 +383,18 @@ pub(super) fn sync_boss_hidden(hwnd: HWND, hidden: bool) {
     });
 }
 
+fn set_tab_visible(session: &WindowInstance, visible: bool) {
+    session.tab_visible.store(visible, Ordering::Release);
+    if let Some(rt) = session.render_target.lock().unwrap().as_ref() {
+        rt.frames.set_tab_visible(visible);
+    }
+}
+
 fn finish_session_closed(session: &Arc<WindowInstance>) {
     // Close the attachment gate before taking the self-referencing RenderTarget.
     session.closing.send_replace(true);
     session.displays.cancel_dock();
-    session.tab_visible.store(false, Ordering::Release);
+    set_tab_visible(session, false);
     session.audio().set_tab_muted(true);
     if let Some(tc) = session.tab_clipboard.get() {
         tc.release();
@@ -422,7 +431,7 @@ fn deactivate_tab_on_ui(ui: Rc<ViewerUiCtx>, session: Arc<WindowInstance>) {
         crate::toolbar::dismiss();
         unlock_dialog::hide_for_tab_switch();
         session.has_frame.store(false, Ordering::Release);
-        session.tab_visible.store(false, Ordering::Release);
+        set_tab_visible(&session, false);
         session.displays.cancel_dock();
         session.audio().set_tab_muted(true);
         if let Some(tc) = session.tab_clipboard.get() {
@@ -444,7 +453,7 @@ fn activate_tab_on_ui(
 ) {
     with_ui_and_session(ui, session.clone(), || {
         session.audio().set_tab_muted(false);
-        session.tab_visible.store(true, Ordering::Release);
+        set_tab_visible(&session, true);
         detached::sync_session_group_prop(hwnd);
         if let Some(rh) = render_host {
             let target = session.render_target.lock().unwrap().clone();
@@ -562,6 +571,8 @@ fn open_session_on_ui(
             toolbar_hwnd: HWND::default(),
             ui: ui.clone(),
             render_host: None,
+            hevc_hint: None,
+            gpu_cache: None,
         });
     });
 
@@ -584,7 +595,7 @@ fn open_session_on_ui(
                     host.active_window = Some(host_id);
                 }
             });
-            session.tab_visible.store(true, Ordering::Release);
+            set_tab_visible(&session, true);
             session.audio().set_tab_muted(false);
             if unsafe { GetForegroundWindow() == win_hwnd } {
                 on_window_activated(win_hwnd);
@@ -667,9 +678,10 @@ pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(i32, i32)>) {
         let src_win = host.windows.get(&src_host)?;
         let group = host.workspace.group(src_host)?;
         let old_index = group.tabs().iter().position(|sid| *sid == id)?;
-        Some((src_host, session, src_win.ui.clone(), src_win.hwnd, src_win.picture, src_win.render_host.clone(), group.active()?, old_index))
+        Some((src_host, session, src_win.ui.clone(), src_win.hwnd, src_win.picture, src_win.render_host.clone(),
+            src_win.hevc_hint, src_win.gpu_cache.clone(), group.active()?, old_index))
     });
-    let Some((src_host, session, src_ui, src_hwnd, src_pic, src_rh, previous, old_index)) = prep else { return };
+    let Some((src_host, session, src_ui, src_hwnd, src_pic, src_rh, hint, cache, previous, old_index)) = prep else { return };
     let was_active = previous == id;
     let old_fullscreen = session.placement.clone_full_wp();
     let old_caption = session.embedded_caption.load(Ordering::Acquire);
@@ -696,6 +708,8 @@ pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(i32, i32)>) {
             toolbar_hwnd: HWND::default(),
             ui: new_ui.clone(),
             render_host: None,
+            hevc_hint: hint,
+            gpu_cache: cache.clone(),
         });
         new_host
     });
@@ -704,8 +718,9 @@ pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(i32, i32)>) {
     let opened = with_ui_and_session(new_ui.clone(), session.clone(), || {
         super::open_existing_session_window(&title, (960, 540), true, pos)
     }).and_then(|pic| {
-        let render = crate::view::decode::RenderHost::start_for_picture(pic, None, None)?;
-        Ok((pic, Some(render)))
+        // Before the first renderer request, let that request supply its actual hint and cache.
+        let render = src_rh.as_ref().map(|_| crate::view::decode::RenderHost::start_for_picture(pic, hint, cache)).transpose()?;
+        Ok((pic, render))
     });
     match opened {
         Ok((pic, new_rh)) => {
@@ -958,8 +973,12 @@ fn attach_render_on_ui(id: SessionId) {
         Some((is_active, session, render_host))
     });
     let Some((is_active, session, Some(rh))) = info else { return };
+    let target = session.render_target.lock().unwrap().clone();
+    if let Some(rt) = &target {
+        // A tab can switch after the queue's watch was initialized but before this binding.
+        rt.frames.set_tab_visible(is_active);
+    }
     if is_active {
-        let target = session.render_target.lock().unwrap().clone();
         rh.set_active(ViewerWindowHandle(session), target);
     }
 }
@@ -980,7 +999,9 @@ fn render_host_on_ui(
         let active = host.workspace.group(window).and_then(|group| group.active())
             .and_then(|sid| host.workspace.session(sid)).ok_or_else(|| anyhow!("no active viewer"))?;
         let viewer = ViewerWindowHandle(active.clone());
-        let rh = crate::view::decode::RenderHost::start_for_picture(tw.picture, hint, cache)?;
+        let rh = crate::view::decode::RenderHost::start_for_picture(tw.picture, hint, cache.clone())?;
+        tw.hevc_hint = hint;
+        tw.gpu_cache = cache;
         rh.set_active(viewer, active.render_target.lock().unwrap().clone());
         tw.render_host = Some(rh.clone());
         Ok(rh)
@@ -1103,6 +1124,24 @@ pub(super) fn dock_at(hwnd: HWND, pt: POINT, child: detached::DockChild) {
         placement::bring_to_foreground(hwnd, false);
     }
     owner.with(|| super::displays::dock_display(child));
+}
+
+impl SessionId {
+    /// Snapshot for the context menu; dispatch by stable host ID after the native menu returns.
+    pub(crate) fn merge_targets(self) -> Vec<(HostWindowId, String)> {
+        TAB_HOST.with_borrow(|host| {
+            let Some(host) = host.as_ref() else { return Vec::new() };
+            let Some(source) = host.workspace.window_for(self) else { return Vec::new() };
+            let mut targets: Vec<_> = host.windows.iter().filter_map(|(&id, tw)| {
+                if id == source || tw.hwnd.is_invalid() { return None; }
+                let active = host.workspace.session(host.workspace.group(id)?.active()?)?;
+                if active.detached.is_pinned() || active.boss_hidden.load(Ordering::Relaxed) { return None; }
+                Some((id, active.state.get()?.title.lock().unwrap().clone()))
+            }).collect();
+            targets.sort_by_key(|(id, _)| id.0);
+            targets
+        })
+    }
 }
 
 /// Finds another top-level `TabWindow` whose caption/tab-strip area contains `screen_pt`,

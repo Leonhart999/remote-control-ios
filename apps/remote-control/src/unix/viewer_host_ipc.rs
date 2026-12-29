@@ -87,21 +87,27 @@ pub(crate) fn start(key: &Path, on_disconnect: impl FnOnce() + Send + 'static) -
 fn serve(socket: UnixStream, key: PathBuf, cmd_as_ctrl: bool) -> Result<()> {
     let mut reader = BufReader::new(socket);
     // A pending entry reserves the device before the UI creates its window.
-    let sessions = Arc::new(Mutex::new(HashMap::<EndpointId, Option<ViewerWindowHandle>>::new()));
+    let sessions = Arc::new(Mutex::new(HashMap::<EndpointId, (u64, Option<ViewerWindowHandle>)>::new()));
+    let mut generations = HashMap::<EndpointId, u64>::new();
     while let Some(msg) = receive(&mut reader)? {
         match msg {
             LobbyToHost::CancelSession { id } => {
-                let window = sessions.lock().unwrap().remove(&id).flatten();
+                let window = sessions.lock().unwrap().remove(&id).and_then(|(_, window)| window);
                 if let Some(window) = window { window.close(); }
             }
             LobbyToHost::RevealSession { id } => {
-                let window = sessions.lock().unwrap().get(&id).cloned().flatten();
+                let window = sessions.lock().unwrap().get(&id).and_then(|(_, window)| window.clone());
                 if let Some(window) = window { window.reveal(); }
             }
             LobbyToHost::NewSession { id, name, session_key, proof, dial, view_args, target, click_at_ms } => {
                 let now = Instant::now();
                 let click_at = now.checked_sub(Duration::from_millis(click_at_ms)).unwrap_or(now);
-                sessions.lock().unwrap().insert(id, None);
+                let generation = {
+                    let next = generations.entry(id).or_insert(0);
+                    *next = next.wrapping_add(1).max(1);
+                    *next
+                };
+                sessions.lock().unwrap().insert(id, (generation, None));
                 let registry = sessions.clone();
                 let key = key.clone();
                 let worker = std::thread::Builder::new().name("viewer-session".into()).spawn(move || {
@@ -128,14 +134,15 @@ fn serve(socket: UnixStream, key: PathBuf, cmd_as_ctrl: bool) -> Result<()> {
                             }),
                             register: Box::new(move |window| {
                                 let mut entries = pending.lock().unwrap();
-                                let Some(slot) = entries.get_mut(&id) else { return false };
+                                let Some((current, slot)) = entries.get_mut(&id) else { return false };
+                                if *current != generation { return false; }
                                 *slot = Some(window);
                                 true
                             }),
                         };
                         view::run_unix_hosted(args, launch)
                     });
-                    registry.lock().unwrap().remove(&id);
+                    let _ = take_session_if_current(&mut registry.lock().unwrap(), id, generation);
                     let line = closed.lock().unwrap().take().unwrap_or_else(|| match result {
                         Ok(()) => "@status closed".into(),
                         Err(e) => format!("@status failed\t{e:#}"),
@@ -150,6 +157,15 @@ fn serve(socket: UnixStream, key: PathBuf, cmd_as_ctrl: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn take_session_if_current<T>(
+    sessions: &mut HashMap<EndpointId, (u64, T)>,
+    id: EndpointId,
+    generation: u64,
+) -> Option<T> {
+    (sessions.get(&id).is_some_and(|(current, _)| *current == generation))
+        .then(|| sessions.remove(&id).expect("session checked").1)
 }
 
 #[cfg(test)]
@@ -177,5 +193,15 @@ mod tests {
         assert!(matches!(receive(&mut reader)?, Some(LobbyToHost::CancelSession { id }) if id == peer));
         assert!(receive::<LobbyToHost>(&mut reader)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn stale_session_exit_cannot_remove_new_generation() {
+        let id = SecretKey::generate().public();
+        let mut sessions = HashMap::from([(id, (2, ())) ]);
+        assert!(take_session_if_current(&mut sessions, id, 1).is_none());
+        assert_eq!(sessions.get(&id).map(|(generation, _)| *generation), Some(2));
+        assert!(take_session_if_current(&mut sessions, id, 2).is_some());
+        assert!(sessions.is_empty());
     }
 }

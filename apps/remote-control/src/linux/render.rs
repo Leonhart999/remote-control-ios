@@ -23,7 +23,7 @@ use crate::{
     codec::{Decoder, Picture, PixelFormat},
     cursor::CursorImage,
     log,
-    proto::{CAN_HEVC, Msg},
+    proto::CAN_HEVC,
     video_rx::{Delivered, FrameQueue},
     window::Handle,
 };
@@ -382,7 +382,8 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
     let mut epoch = 0;
 
     while !sh.quit.load(Ordering::Relaxed) {
-        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
+        let wait = if frames.tab_visible() { Duration::from_millis(50) } else { Duration::from_secs(60) };
+        if !frames.take_wait_into(wait, &mut batch) {
             break;
         }
 
@@ -398,8 +399,8 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
             last_shown = None;
         }
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
-        if let Some(fps) = throttle.update(minimized, reconnecting, Instant::now()) {
-            let _ = sh.ctrl.send(Msg::Throttle { fps });
+        if throttle.update(minimized, reconnecting, Instant::now()).is_some() {
+            sh.throttle.set_window_minimized(throttle.throttled);
         }
         if !tab_visible {
             dec = None;

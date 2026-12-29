@@ -811,10 +811,11 @@ impl ToolbarUi {
 
     /// Returns `(closed_popup, collapsed_pill)`.
     pub(crate) fn dismiss(&mut self, now: Instant, fullscreen: bool) -> (bool, bool) {
-        let closed_popup = self.popup.is_some();
-        if closed_popup {
+        let closed_popup = self.popup.is_some() || self.tabs.menu_open;
+        if self.popup.is_some() {
             self.set_popup(None);
         }
+        self.tabs.menu_open = false;
         let was_open = self.pill.open;
         if fullscreen {
             let held = self.is_held(&info());
@@ -3136,6 +3137,17 @@ fn hsep(ui: &mut egui::Ui, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismiss_closes_tab_context_menu() {
+        let mut toolbar = ToolbarUi::new(true);
+        toolbar.tabs.menu_open = true;
+        assert!(toolbar.has_popup());
+        let (closed, collapsed) = toolbar.dismiss(Instant::now(), false);
+        assert!(closed);
+        assert!(!collapsed);
+        assert!(!toolbar.has_popup());
+    }
 
     #[test]
     fn autoclose_requires_fresh_activity_not_reopened_history() {

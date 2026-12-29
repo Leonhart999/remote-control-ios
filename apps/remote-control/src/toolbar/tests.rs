@@ -675,19 +675,21 @@ fn input_preference_actions_refresh_only_after_a_successful_save() {
     viewer.with(|| {
         let mut st = test_state();
         st.more_menu = true;
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Unchanged);
+        assert!(!run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
         quality.set_streaming((320, 240), Streaming { host_mac: true, ..Default::default() });
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Refresh);
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Refresh);
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleClipboardSync), MonEffect::Refresh);
+        assert!(run_mon_action(&mut st, MonAction::ToggleInvertScroll).dispatch());
+        assert!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
+        let effect = run_mon_action(&mut st, MonAction::ToggleClipboardSync);
+        assert!(quality.clipboard_sync() && clipboard_messages().is_empty(), "preparation must not send or save");
+        assert!(effect.dispatch());
         assert_eq!(clipboard_messages(), [false]);
         let saved = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
         assert!(!saved.clipboard_sync());
         assert!(saved.invert_scroll() && !saved.effective_swap_ctrl_cmd() && st.more_menu);
         std::fs::write(dir.join("vdisplay-view.txt"), [0xff]).unwrap();
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Unchanged);
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Unchanged);
-        assert_eq!(run_mon_action(&mut st, MonAction::ToggleClipboardSync), MonEffect::Unchanged);
+        assert!(!run_mon_action(&mut st, MonAction::ToggleInvertScroll).dispatch());
+        assert!(!run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
+        assert!(!run_mon_action(&mut st, MonAction::ToggleClipboardSync).dispatch());
         assert!(clipboard_messages().is_empty() && !quality.clipboard_sync());
         assert!(quality.invert_scroll() && !quality.effective_swap_ctrl_cmd());
     });
@@ -775,6 +777,28 @@ fn more_disconnect_and_minimize_defer_window_effects() {
         run_mon_action(&mut st, MonAction::FilesOpenFolder(folder.clone())),
         MonEffect::FilesOpenFolder(folder),
     );
+}
+
+#[test]
+fn drop_caption_rejects_reentrant_hit_while_toolbar_state_is_borrowed() {
+    let ui = window::ui_ctx();
+    let mut st = test_state();
+    st.full = true;
+    let previous = ui.toolbar.state.replace(Some(st));
+    let pt = POINT::default();
+    assert!(drop_caption_accepts(pt));
+    assert_eq!(with(|_| drop_caption_accepts(pt)), Some(false));
+    assert!(drop_caption_accepts(pt));
+    ui.toolbar.state.replace(previous);
+}
+
+#[test]
+fn cascade_shortcut_dismisses_before_dispatching_the_chord() {
+    let mut st = test_state();
+    st.more_menu = true;
+    let effect = super::actions::run_cascade_action(&mut st, CascadeAction::SendPcShortcut(0));
+    assert!(!st.more_menu);
+    assert_eq!(effect, MonEffect::SendChord(crate::viewer_menu::PC_SHORTCUTS[0].scans));
 }
 
 fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {

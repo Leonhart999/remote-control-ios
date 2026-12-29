@@ -333,6 +333,91 @@ impl PauseStatus {
     }
 }
 
+const THROTTLE_AWAY_GRACE: Duration = Duration::from_millis(800);
+
+#[derive(Default)]
+struct ThrottleState {
+    tab_away: bool,
+    window_minimized: bool,
+    decode_cap_fps: u8,
+    last_sent: Option<u8>,
+}
+
+/// Single point of arbitration for all viewer-side capture limits.
+/// `THROTTLE_AWAY` wins over minimize, which wins over a decoder cap.
+pub(super) struct ThrottleArbiter {
+    ctrl: CtrlTx,
+    state: Mutex<ThrottleState>,
+}
+
+impl ThrottleArbiter {
+    fn new(ctrl: CtrlTx) -> Self { Self { ctrl, state: Mutex::default() } }
+
+    fn effective(state: &ThrottleState) -> u8 {
+        if state.tab_away { crate::proto::THROTTLE_AWAY }
+        else if state.window_minimized { 5 }
+        else { state.decode_cap_fps }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut ThrottleState)) {
+        let next = {
+            let mut state = self.state.lock().unwrap();
+            f(&mut state);
+            let next = Self::effective(&state);
+            if state.last_sent == Some(next) { return; }
+            state.last_sent = Some(next);
+            next
+        };
+        let _ = self.ctrl.send(Msg::Throttle { fps: next });
+    }
+
+    pub(super) fn set_tab_away(&self, away: bool) { self.update(|s| s.tab_away = away); }
+    pub(super) fn set_window_minimized(&self, minimized: bool) { self.update(|s| s.window_minimized = minimized); }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn set_decode_cap(&self, fps: u8) { self.update(|s| s.decode_cap_fps = fps); }
+    pub(super) fn tab_away(&self) -> bool { self.state.lock().unwrap().tab_away }
+
+    /// Re-send the current value after a new control stream is installed.
+    pub(super) fn replay(&self) {
+        let fps = {
+            let mut state = self.state.lock().unwrap();
+            let fps = Self::effective(&state);
+            state.last_sent = Some(fps);
+            fps
+        };
+        let _ = self.ctrl.send(Msg::Throttle { fps });
+    }
+
+    #[cfg(test)]
+    fn effective_for_test(tab_away: bool, minimized: bool, cap: u8) -> u8 {
+        Self::effective(&ThrottleState { tab_away, window_minimized: minimized, decode_cap_fps: cap, last_sent: None })
+    }
+}
+
+fn spawn_tab_visibility_watch(
+    rt: &tokio::runtime::Handle,
+    sh: Arc<Shared>,
+    mut visibility: watch::Receiver<bool>,
+) {
+    rt.spawn(crate::session_log::task(async move {
+        loop {
+            if *visibility.borrow() {
+                sh.throttle.set_tab_away(false);
+                if visibility.changed().await.is_err() { break; }
+                continue;
+            }
+            match tokio::time::timeout(THROTTLE_AWAY_GRACE, visibility.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if !*visibility.borrow() { sh.throttle.set_tab_away(true); }
+                    if visibility.changed().await.is_err() { break; }
+                }
+            }
+        }
+    }));
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct InitialDial {
     pub(super) t_start: Instant,
@@ -430,6 +515,7 @@ pub(super) fn format_dial_funnel(f: &net::DialFunnel, retried: bool) -> String {
 
 struct Shared {
     ctrl: CtrlTx,
+    pub(super) throttle: ThrottleArbiter,
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
     /// Its endpoint (another one after a 线路 change).
@@ -1602,5 +1688,19 @@ mod tests {
         require_h264(&caps);
         assert!(!rx.has_changed().unwrap());
         assert_eq!(send_hello(&mut rx), kept); // Later network reconnect.
+    }
+}
+
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::ThrottleArbiter;
+
+    #[test]
+    fn throttle_priority_is_away_then_minimized_then_decode_cap() {
+        assert_eq!(ThrottleArbiter::effective_for_test(false, false, 0), 0);
+        assert_eq!(ThrottleArbiter::effective_for_test(false, false, 30), 30);
+        assert_eq!(ThrottleArbiter::effective_for_test(false, true, 30), 5);
+        assert_eq!(ThrottleArbiter::effective_for_test(true, true, 30), crate::proto::THROTTLE_AWAY);
     }
 }

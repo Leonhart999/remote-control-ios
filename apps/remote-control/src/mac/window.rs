@@ -68,6 +68,7 @@ pub(crate) struct WindowInstance {
     sessions: Option<(Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>)>,
     pub(crate) tab: Option<crate::clipsync::TabClipboard>,
     pub(crate) visible: Arc<AtomicBool>,
+    pub(crate) frames: OnceLock<Arc<crate::video_rx::FrameQueue>>,
     pub(crate) visibility_revision: AtomicU64,
     render_wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     cancelled: tokio_util::sync::CancellationToken,
@@ -121,6 +122,7 @@ impl WindowInstance {
 
     pub(crate) fn set_visible(&self, visible: bool) -> bool {
         if self.visible.swap(visible, Ordering::AcqRel) == visible { return false; }
+        if let Some(frames) = self.frames.get() { frames.set_tab_visible(visible); }
         self.audio().set_tab_muted(!visible);
         self.visibility_revision.fetch_add(1, Ordering::Release);
         if let Some(wake) = self.render_wake.get() { wake(); }

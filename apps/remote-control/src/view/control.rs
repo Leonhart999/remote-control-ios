@@ -394,7 +394,9 @@ pub(super) fn spawn_watchdog(
             }
             let now = tokio::time::Instant::now();
             // This watchdog starts only after admission; Waiting can precede a late Info.
-            let paused = sh.paused.load(Ordering::SeqCst) || local().picture_epoch.load(Ordering::Acquire) & 1 != 0;
+            let paused = sh.paused.load(Ordering::SeqCst)
+                || sh.throttle.tab_away()
+                || local().picture_epoch.load(Ordering::Acquire) & 1 != 0;
             if first.deadline(paused, sh.hint.load(Ordering::SeqCst), now).is_some_and(|due| now >= due) {
                 let why = tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived in 10s");
                 conn.close(0u32.into(), b"no first video frame");

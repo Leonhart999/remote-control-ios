@@ -98,6 +98,7 @@ pub(crate) struct WindowInstance {
     pub(crate) session_id: AtomicU64,
     pub(crate) host_window_id: AtomicU64,
     pub(crate) tab_visible: Arc<AtomicBool>,
+    pub(crate) frames: OnceLock<Arc<crate::video_rx::FrameQueue>>,
     pub(crate) tab_clipboard: OnceLock<crate::clipsync::TabClipboard>,
     pub(crate) frame_slot: Arc<crate::view::render::FrameSlot>,
     pub(crate) toolbar: crate::toolbar::ToolbarSession,
@@ -146,6 +147,7 @@ impl WindowInstance {
             session_id: AtomicU64::new(0),
             host_window_id: AtomicU64::new(0),
             tab_visible: Arc::new(AtomicBool::new(true)),
+            frames: OnceLock::new(),
             tab_clipboard: OnceLock::new(),
             frame_slot: Arc::new(crate::view::render::FrameSlot::new()),
             toolbar: Default::default(),
@@ -578,6 +580,7 @@ fn update_workspace(edit: impl FnOnce(&mut TabWorkspace<Arc<WindowInstance>>)) {
         if !after.iter().any(|(_, view)| Arc::ptr_eq(view, instance)) {
             if let Some(tab) = instance.tab_clipboard.get() { tab.release(); }
             instance.tab_visible.store(false, Ordering::Release);
+            if let Some(frames) = instance.frames.get() { frames.set_tab_visible(false); }
             instance.audio().set_tab_muted(true);
         }
         crate::view::render::invalidate_tab_picture(&instance.local);
@@ -586,6 +589,7 @@ fn update_workspace(edit: impl FnOnce(&mut TabWorkspace<Arc<WindowInstance>>)) {
     for (host, instance) in &after {
         instance.host_window_id.store(host.0, Ordering::Release);
         if !instance.tab_visible.swap(true, Ordering::AcqRel) {
+            if let Some(frames) = instance.frames.get() { frames.set_tab_visible(true); }
             instance.audio().set_tab_muted(false);
         }
         if let Some(tab) = instance.tab_clipboard.get() {
@@ -1392,16 +1396,22 @@ pub fn tracked_child(display: &str) -> Option<u32> {
     matches!(entry.child.try_wait(), Ok(None)).then(|| entry.child.id())
 }
 
-// X translates against current stacking, including WM frames and override-redirect
-// popups not present in _NET_CLIENT_LIST_STACKING. Never infer a Wayland origin.
-fn x11_drop_local(window: &Window, x: f64, y: f64, scale: f32) -> Option<Pos2> {
-    let xid: u32 = match window.window_handle().ok()?.as_raw() {
+fn x11_window_id(window: &Window) -> Option<u32> {
+    match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Xlib(h) => h.window.try_into().ok()?,
         RawWindowHandle::Xcb(h) => h.window.get(),
         _ => return None,
-    };
+    }
+}
+
+// X translates against current stacking, including WM frames and override-redirect
+// popups not present in _NET_CLIENT_LIST_STACKING. Never infer a Wayland origin.
+fn x11_drop_local(window: &Window, x: f64, y: f64, scale: f32) -> Option<Pos2> {
+    let xid = x11_window_id(window)?;
     x11_client_drop(xid, x, y, scale)
 }
+
+fn x11_hit_is_target(target: u32, hit: u32) -> bool { target == hit }
 
 fn x11_client_drop(xid: u32, x: f64, y: f64, scale: f32) -> Option<Pos2> {
     use x11rb::protocol::xproto::ConnectionExt;
@@ -1413,7 +1423,7 @@ fn x11_client_drop(xid: u32, x: f64, y: f64, scale: f32) -> Option<Pos2> {
     loop {
         let hit = conn.translate_coordinates(root, top, x, y).ok()?.reply().ok()?;
         if !hit.same_screen { return None; }
-        if top == xid { return Some(Pos2::new(f32::from(hit.dst_x) / scale, f32::from(hit.dst_y) / scale)); }
+        if x11_hit_is_target(xid, top) { return Some(Pos2::new(f32::from(hit.dst_x) / scale, f32::from(hit.dst_y) / scale)); }
         if hit.child == x11rb::NONE { return None; }
         top = hit.child;
     }
@@ -2805,9 +2815,14 @@ impl ViewerApp {
         let origin = from.window.inner_position().ok()?;
         let x = origin.x as f64 + f64::from(pos.x * from.ctx.pixels_per_point());
         let y = origin.y as f64 + f64::from(pos.y * from.ctx.pixels_per_point());
+        let x11 = x11_window_id(&from.window).is_some();
         self.host_windows.iter().find_map(|(&host, id)| {
             let viewer = self.windows.get(id)?;
             if host == source || viewer.window.is_minimized() == Some(true) { return None; }
+            if x11 {
+                let xid = x11_window_id(&viewer.window)?;
+                x11_client_drop(xid, x, y, viewer.ctx.pixels_per_point())?;
+            }
             let origin = viewer.window.inner_position().ok()?;
             let scale = f64::from(viewer.ctx.pixels_per_point());
             let local = Pos2::new(((x - origin.x as f64) / scale) as f32, ((y - origin.y as f64) / scale) as f32);
@@ -3468,6 +3483,7 @@ impl ActiveViewer {
         {
             self.local_keys.insert(event.physical_key);
             self.toolbar.dismiss(Instant::now(), self.fullscreen);
+            egui::Popup::close_all(&self.ctx);
             self.window.request_redraw();
             self.sync_lock_keys();
             return;
@@ -4245,6 +4261,12 @@ mod tests {
         assert_eq!(x11_client_drop(owner, 60.0, 70.0, 2.0), Some(Pos2::new(10.0, 10.0)));
         assert_eq!(x11_client_drop(owner, 35.0, 45.0, 1.0), None);
         assert_eq!(x11_client_drop(owner, f64::NAN, 70.0, 1.0), None);
+    }
+
+    #[test]
+    fn x11_hit_accepts_only_the_candidate_window() {
+        assert!(x11_hit_is_target(7, 7));
+        assert!(!x11_hit_is_target(7, 8));
     }
 
     #[test]

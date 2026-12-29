@@ -23,7 +23,7 @@ use crate::{
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     },
     macviewer::Handle,
-    proto::{CAN_HEVC, CAN_HEVC444, Msg},
+    proto::{CAN_HEVC, CAN_HEVC444},
     video_rx::{Delivered, FrameQueue},
 };
 
@@ -123,9 +123,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
     let mut last_key_req: Option<Instant> = None;
     let mut last_shown: Option<Instant> = None;
     let mut minimized_since: Option<Instant> = None;
-    let mut minimize_throttled = false;
     let mut decode_throttle = DecodeThrottle::default();
-    let mut sent_throttle: u8 = 0;
     let mut decode_fails: u32 = 0;
     let mut reject_444 = false;
     let mut h264_only = false;
@@ -147,7 +145,6 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             decode_throttle = DecodeThrottle::default();
             decode_fails = 0;
             minimized_since = None;
-            minimize_throttled = false;
             last_shown = None;
             *sh.last_picture.lock().unwrap() = None;
             if frames.tab_visible() {
@@ -177,18 +174,11 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
-                minimize_throttled = true;
+                sh.throttle.set_window_minimized(true);
             }
         } else {
             minimized_since = None;
-            minimize_throttled = false;
-        }
-        let desired = if minimize_throttled { MINIMIZE_THROTTLE_FPS } else { decode_throttle.cap_fps };
-        if reconnecting {
-            sent_throttle = 0;
-        } else if desired != sent_throttle {
-            sent_throttle = desired;
-            let _ = sh.ctrl.send(Msg::Throttle { fps: desired });
+            sh.throttle.set_window_minimized(false);
         }
         let wait = if minimized || reconnecting {
             base_wait.min(Duration::from_millis(200))
@@ -301,6 +291,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         if batch_len > 0 || dropped > 0 {
             decode_throttle.on_batch(batch_len, dropped, Instant::now());
         }
+        sh.throttle.set_decode_cap(decode_throttle.cap_fps);
     }
     autoreleasepool(|_| drop(dec));
     Ok(())

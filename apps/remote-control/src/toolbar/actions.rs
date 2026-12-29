@@ -280,8 +280,8 @@ pub fn on_key(vk: u32) {
         }
         return;
     }
-    let handled = with(|s| {
-        let Some(field) = s.mon_field else { return false };
+    let effect = with(|s| {
+        let field = s.mon_field?;
         match vk {
             0x08 => {
                 // VK_BACK
@@ -291,7 +291,7 @@ pub fn on_key(vk: u32) {
                     CreateField::Hz => &mut s.mon_hz_buf,
                 };
                 buf.pop();
-                true
+                Some(MonEffect::Refresh)
             }
             0x09 => {
                 // VK_TAB
@@ -300,24 +300,19 @@ pub fn on_key(vk: u32) {
                     CreateField::Height => CreateField::Hz,
                     CreateField::Hz => CreateField::Width,
                 });
-                true
+                Some(MonEffect::Refresh)
             }
-            0x0D => {
-                // VK_RETURN
-                submit_mon_create(s);
-                true
-            }
+            0x0D => Some(run_mon_action(s, MonAction::CreateSubmit)),
             0x1B => {
                 // VK_ESCAPE
                 s.mon_field = None;
-                true
+                Some(MonEffect::Refresh)
             }
-            _ => false,
+            _ => None,
         }
-    })
-    .unwrap_or(false);
-    if handled {
-        changed();
+    }).flatten();
+    if let Some(effect) = effect {
+        effect.dispatch();
     }
 }
 
@@ -610,6 +605,11 @@ fn open_tab_context_menu(hwnd: HWND, session_id: crate::tabs::SessionId, client_
             let move_label = HSTRING::from(tr("移到新窗口", "Move to new window"));
             let _ = AppendMenuW(menu, MF_STRING, 1, &move_label);
         }
+        let targets = session_id.merge_targets();
+        for (i, (_, title)) in targets.iter().enumerate() {
+            let label = HSTRING::from(format!("{} · {}", tr("合并至", "Merge into"), title.replace('&', "&&")));
+            let _ = AppendMenuW(menu, MF_STRING, 3 + i, &label);
+        }
         let close_label = HSTRING::from(tr("关闭标签页", "Close tab"));
         let _ = AppendMenuW(menu, MF_STRING, 2, &close_label);
         let cmd = TrackPopupMenuEx(
@@ -625,6 +625,11 @@ fn open_tab_context_menu(hwnd: HWND, session_id: crate::tabs::SessionId, client_
         match cmd {
             1 => window::detach_tab(session_id, Some((pt.x, pt.y))),
             2 => window::close_session(session_id),
+            n if n >= 3 => {
+                if let Some((target, _)) = targets.get((n - 3) as usize) {
+                    window::merge_tab(session_id, *target, None);
+                }
+            }
             _ => {}
         }
     }
@@ -1028,71 +1033,42 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
     }
 }
 
-fn submit_mon_create(st: &mut State) {
-    let Ok(custom) = validate_mon_draft(st) else { return };
-    if !viewer_actions::create_vdisplay(custom) {
-        return;
-    }
-    st.mon_field = None;
-    st.monitor_menu = false;
-    st.mon_view = MonView::List;
-    st.no_disp_create_open = false;
-    window::request_remote_windows(false);
+/// Prepared under the toolbar borrow, dispatched after it drops (native actions can re-enter).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MonEffect {
+    Refresh, Toolbar(Part), Chip(Chip), Minimize, Disconnect,
+    Select(usize, String), Detach(String, String, bool), SetMonitorDpi(String, u16),
+    ToggleRememberMonitorDpi, CloseVirtual(String), PullWindow(u64),
+    CreateDraft(Option<(u16, u16, u16)>), CreatePreset(Option<(u16, u16, u16)>), InstallDriver,
+    DismissErr, TogglePrivacy, ToggleAutoPrivacy, ToggleLockOnDisconnect,
+    SetPrivacyMode(bool), ToggleRememberVdisplays,
+    ToggleClipboardSync, ToggleInvertScroll, ToggleSwapCtrlCmd, ToggleLocalPassthrough,
+    GameMouse, SendSas, Unlock, Terminal, SendChord(&'static [u16]),
+    FilesPick(HWND), FilesOpenDefaultDir, FilesCancel(String), FilesRetry(String),
+    FilesOpenFolder(std::path::PathBuf),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Detach(String, String, bool), Toolbar(Part), Minimize, Disconnect, FilesOpenFolder(std::path::PathBuf) }
-
-/// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
 pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
+    use MonEffect as E;
     match action {
-        MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
-        MonAction::ToggleRememberMonitorDpi => {
-            if !window::input() {
-                return MonEffect::Refresh;
-            }
-            window::toggle_remember_monitor_dpi();
-        }
-        MonAction::SelectMonitor(idx, id) => {
-            let (_, list) = window::monitors_list();
-            let Some(index) = resolve_monitor_row(&list, idx, &id) else { return MonEffect::Refresh };
-            st.monitor_menu = false;
-            st.mon_view = MonView::List;
-            st.mon_field = None;
-            st.mon_hover = None;
-            st.mon_pressed = None;
-            return MonEffect::Select(index);
-        }
+        MonAction::SetMonitorDpi(id, dpi) => return E::SetMonitorDpi(id, dpi),
+        MonAction::ToggleRememberMonitorDpi => return E::ToggleRememberMonitorDpi,
+        MonAction::SelectMonitor(idx, id) => return E::Select(idx, id),
         MonAction::Detach(id, label, private) => {
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
-            return MonEffect::Detach(id, label, private);
+            return E::Detach(id, label, private);
         }
-        MonAction::CloseVirtual(id) => {
-            if st.mon_closing.contains(&id) || crate::view::detached_displays().contains(&id) {
-                return MonEffect::Refresh;
-            }
-            let (_, list) = window::monitors_list();
-            if list.iter().any(|m| m.id == id && (m.protected || m.kind == VDISP_KIND_PERSISTENT)) {
-                return MonEffect::Refresh;
-            }
-            window::clear_vdisplay_error();
-            if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
-                st.mon_closing.insert(id);
-            } else {
-                window::set_vdisplay_error(tr("连接已断开，未发送关闭请求", "Disconnected; display closure was not sent").into());
-            }
-        }
+        MonAction::CloseVirtual(id) if !st.mon_closing.contains(&id) => return E::CloseVirtual(id),
+        MonAction::CloseVirtual(_) => {}
         MonAction::PullWindow(hwnd) => {
-            let (cur, _) = window::monitors_list();
-            window::move_window_to_monitor(hwnd, cur);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
-            window::request_remote_windows(false);
+            return E::PullWindow(hwnd);
         }
         MonAction::OpenCreate => {
             st.mon_view = MonView::Create;
@@ -1122,46 +1098,14 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         MonAction::FocusField(f) => {
             st.mon_field = Some(f);
         }
-        MonAction::CreateSubmit => {
-            submit_mon_create(st);
-        }
-        MonAction::InstallDriver => viewer_actions::install_vdisplay_driver(),
-        MonAction::DismissErr => {
-            window::clear_vdisplay_error();
-            window::clear_privacy_error();
-        }
-        MonAction::TogglePrivacy => {
-            if !window::privacy_allowed() {
-                return MonEffect::Refresh;
-            }
-            window::clear_vdisplay_error();
-            window::request_privacy_screen(!window::privacy_screen());
-        }
-        MonAction::ToggleAutoPrivacy => {
-            if !window::privacy_allowed() {
-                return MonEffect::Refresh;
-            }
-            quality::current().toggle_auto_privacy();
-        }
-        MonAction::ToggleLockOnDisconnect => {
-            if !window::privacy_allowed() || window::privacy_screen() {
-                return MonEffect::Refresh;
-            }
-            let on = quality::current().toggle_lock_on_disconnect();
-            window::send_ctrl(Msg::SetLockOnDisconnect { on });
-        }
-        MonAction::SetPrivacyMode(overlay) => {
-            if window::privacy_screen() || (!overlay && quality::host_linux()) {
-                return MonEffect::Refresh;
-            }
-            quality::current().set_privacy_overlay(overlay);
-        }
-        MonAction::ToggleRememberVdisplays => {
-            if !window::input() || window::detached() {
-                return MonEffect::Refresh;
-            }
-            window::toggle_remember_vdisplays();
-        }
+        MonAction::CreateSubmit => return validate_mon_draft(st).map_or(E::Refresh, E::CreateDraft),
+        MonAction::InstallDriver => return E::InstallDriver,
+        MonAction::DismissErr => return E::DismissErr,
+        MonAction::TogglePrivacy => return E::TogglePrivacy,
+        MonAction::ToggleAutoPrivacy => return E::ToggleAutoPrivacy,
+        MonAction::ToggleLockOnDisconnect => return E::ToggleLockOnDisconnect,
+        MonAction::SetPrivacyMode(overlay) => return E::SetPrivacyMode(overlay),
+        MonAction::ToggleRememberVdisplays => return E::ToggleRememberVdisplays,
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;
             st.mon_field = None;
@@ -1174,45 +1118,19 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_hover = None;
             st.mon_pressed = None;
         }
-        MonAction::ToggleClipboardSync => {
-            if viewer_actions::toggle_clipboard_sync().is_none() {
-                return MonEffect::Unchanged;
-            }
-        }
-        MonAction::ToggleInvertScroll | MonAction::ToggleSwapCtrlCmd => {
-            let saved = if action == MonAction::ToggleInvertScroll {
-                viewer_actions::toggle_invert_scroll()
-            } else {
-                viewer_actions::toggle_swap_ctrl_cmd()
+        MonAction::ToggleClipboardSync => return E::ToggleClipboardSync,
+        MonAction::ToggleInvertScroll => return E::ToggleInvertScroll,
+        MonAction::ToggleSwapCtrlCmd => return E::ToggleSwapCtrlCmd,
+        MonAction::ToggleLocalPassthrough => return E::ToggleLocalPassthrough,
+        MonAction::MoreGameMouse | MonAction::MoreSendSas | MonAction::MoreUnlock | MonAction::MoreTerminal => {
+            st.more_menu = false;
+            st.more_guide = false;
+            return match action {
+                MonAction::MoreGameMouse => E::GameMouse,
+                MonAction::MoreSendSas => E::SendSas,
+                MonAction::MoreUnlock => E::Unlock,
+                _ => E::Terminal,
             };
-            if saved.is_none() { return MonEffect::Unchanged; }
-        }
-        MonAction::ToggleLocalPassthrough => {
-            if !window::input() || !window::toggle_local_passthrough_enabled() {
-                return MonEffect::Unchanged;
-            }
-        }
-        MonAction::MoreGameMouse => {
-            st.more_menu = false;
-            st.more_guide = false;
-            window::request_game_mouse(); // menu start runs after this no-activate popup closes
-        }
-        MonAction::MoreSendSas => {
-            st.more_menu = false;
-            st.more_guide = false;
-            window::send_sas();
-        }
-        MonAction::MoreUnlock => {
-            st.more_menu = false;
-            st.more_guide = false;
-            if !window::request_manual_unlock() {
-                window::open_unlock_dialog();
-            }
-        }
-        MonAction::MoreTerminal => {
-            st.more_menu = false;
-            st.more_guide = false;
-            crate::term::open_for_session();
         }
         MonAction::MoreOpenGuide => {
             st.more_guide = true;
@@ -1232,36 +1150,144 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         MonAction::SendMacShortcut(i) => {
             if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
                 st.more_menu = false;
-                window::send_chord(k.scans);
+                return E::SendChord(k.scans);
             }
         }
-        MonAction::FilesPick => {
-            let win = crate::window::current_instance();
-            let has_peer = win.toolbar.file_peer.lock().unwrap().is_some();
-            if crate::viewer_menu::files_caps(window::input(), has_peer).can_send {
-                pick_files_async(st.owner);
-            }
-        }
-        MonAction::FilesOpenDefaultDir => {
-            if crate::viewer_menu::files_caps(window::input(), false).can_open_remote_dir {
-                window::send_ctrl(Msg::OpenFileTransferDir);
-            }
-        }
-        MonAction::FilesCancel(job_id) => {
-            let win = crate::window::current_instance();
-            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
-                let _ = handle.request(crate::files::FileCommand::Cancel { job_id });
-            }
-        }
-        MonAction::FilesRetry(job_id) => {
-            let win = crate::window::current_instance();
-            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
-                let _ = handle.request(crate::files::FileCommand::Retry { job_id });
-            }
-        }
-        MonAction::FilesOpenFolder(path) => return MonEffect::FilesOpenFolder(path),
+        MonAction::FilesPick => return E::FilesPick(st.owner),
+        MonAction::FilesOpenDefaultDir => return E::FilesOpenDefaultDir,
+        MonAction::FilesCancel(id) => return E::FilesCancel(id),
+        MonAction::FilesRetry(id) => return E::FilesRetry(id),
+        MonAction::FilesOpenFolder(path) => return E::FilesOpenFolder(path),
     }
-    MonEffect::Refresh
+    E::Refresh
+}
+
+impl MonEffect {
+    /// False means the command was not applied: repaint the pressed row without a full refresh.
+    pub(super) fn dispatch(self) -> bool {
+        match self {
+            Self::Refresh => {}
+            Self::Toolbar(part) => {
+                if matches!(part, Part::Pin | Part::Full) { dismiss(); }
+                act(part);
+                return true;
+            }
+            Self::Chip(c) => c.choose(),
+            Self::Minimize => { dismiss(); window::minimize(); return true; }
+            Self::Disconnect => { dismiss(); window::disconnect(); return true; }
+            Self::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
+            Self::ToggleRememberMonitorDpi => {
+                if window::input() { window::toggle_remember_monitor_dpi(); }
+            }
+            Self::Select(idx, id) => {
+                let (_, list) = window::monitors_list();
+                if let Some(index) = resolve_monitor_row(&list, idx, &id) {
+                    with(|st| {
+                        st.monitor_menu = false;
+                        st.mon_view = MonView::List;
+                        st.mon_field = None;
+                        st.mon_hover = None;
+                        st.mon_pressed = None;
+                    });
+                    window::select_monitor_index(index);
+                    if !window::detached() { window::request_remote_windows(false); }
+                }
+            }
+            Self::Detach(id, label, private) => {
+                crate::view::detach_display(id, label, private);
+                window::request_remote_windows(false);
+            }
+            Self::CloseVirtual(id) => {
+                let (_, list) = window::monitors_list();
+                if !crate::view::detached_displays().contains(&id)
+                    && !list.iter().any(|m| m.id == id && (m.protected || m.kind == VDISP_KIND_PERSISTENT))
+                {
+                    window::clear_vdisplay_error();
+                    if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
+                        with(|st| st.mon_closing.insert(id));
+                    } else {
+                        window::set_vdisplay_error(tr("连接已断开，未发送关闭请求", "Disconnected; display closure was not sent").into());
+                    }
+                }
+            }
+            Self::PullWindow(hwnd) => {
+                window::move_window_to_monitor(hwnd, window::monitors_list().0);
+                window::request_remote_windows(false);
+            }
+            Self::CreateDraft(custom) => {
+                if viewer_actions::create_vdisplay(custom) {
+                    with(|st| {
+                        st.mon_field = None;
+                        st.monitor_menu = false;
+                        st.mon_view = MonView::List;
+                        st.no_disp_create_open = false;
+                    });
+                    window::request_remote_windows(false);
+                }
+            }
+            Self::CreatePreset(custom) => {
+                if viewer_actions::create_vdisplay(custom) { with(dismiss_popup_state); }
+            }
+            Self::InstallDriver => viewer_actions::install_vdisplay_driver(),
+            Self::DismissErr => { window::clear_vdisplay_error(); window::clear_privacy_error(); }
+            Self::TogglePrivacy => {
+                if window::privacy_allowed() {
+                    window::clear_vdisplay_error();
+                    window::request_privacy_screen(!window::privacy_screen());
+                }
+            }
+            Self::ToggleAutoPrivacy => {
+                if window::privacy_allowed() { quality::current().toggle_auto_privacy(); }
+            }
+            Self::ToggleLockOnDisconnect => {
+                if window::privacy_allowed() && !window::privacy_screen() {
+                    let on = quality::current().toggle_lock_on_disconnect();
+                    window::send_ctrl(Msg::SetLockOnDisconnect { on });
+                }
+            }
+            Self::SetPrivacyMode(overlay) => {
+                if !window::privacy_screen() && (overlay || !quality::host_linux()) {
+                    quality::current().set_privacy_overlay(overlay);
+                }
+            }
+            Self::ToggleRememberVdisplays => {
+                if window::input() && !window::detached() { window::toggle_remember_vdisplays(); }
+            }
+            Self::ToggleClipboardSync => { if viewer_actions::toggle_clipboard_sync().is_none() { return false; } }
+            Self::ToggleInvertScroll => { if viewer_actions::toggle_invert_scroll().is_none() { return false; } }
+            Self::ToggleSwapCtrlCmd => { if viewer_actions::toggle_swap_ctrl_cmd().is_none() { return false; } }
+            Self::ToggleLocalPassthrough => {
+                if !window::input() || !window::toggle_local_passthrough_enabled() { return false; }
+            }
+            Self::GameMouse => window::request_game_mouse(),
+            Self::SendSas => window::send_sas(),
+            Self::Unlock => { if !window::request_manual_unlock() { window::open_unlock_dialog(); } }
+            Self::Terminal => crate::term::open_for_session(),
+            Self::SendChord(scans) => window::send_chord(scans),
+            Self::FilesPick(owner) => {
+                let win = window::current_instance();
+                let has_peer = win.toolbar.file_peer.lock().unwrap().is_some();
+                if crate::viewer_menu::files_caps(window::input(), has_peer).can_send { pick_files_async(owner); }
+            }
+            Self::FilesOpenDefaultDir => {
+                if crate::viewer_menu::files_caps(window::input(), false).can_open_remote_dir {
+                    window::send_ctrl(Msg::OpenFileTransferDir);
+                }
+            }
+            Self::FilesCancel(job_id) => request_file_job(crate::files::FileCommand::Cancel { job_id }),
+            Self::FilesRetry(job_id) => request_file_job(crate::files::FileCommand::Retry { job_id }),
+            Self::FilesOpenFolder(path) => { let _ = crate::files::open_containing_folder(&path); }
+        }
+        changed();
+        true
+    }
+}
+
+fn request_file_job(command: crate::files::FileCommand) {
+    let win = window::current_instance();
+    if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
+        let _ = handle.request(command);
+    }
 }
 
 fn start_animation(hwnd: HWND, st: &mut State) {
@@ -1729,13 +1755,10 @@ fn animate_pop(hwnd: HWND) {
     }
 }
 
-fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
+pub(super) fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
     match action {
         CascadeAction::Toolbar(part) => MonEffect::Toolbar(part),
-        CascadeAction::Chip(c) => {
-            c.choose();
-            MonEffect::Refresh
-        }
+        CascadeAction::Chip(c) => MonEffect::Chip(c),
         CascadeAction::Mon(m) => {
             let close_after = matches!(
                 m,
@@ -1754,18 +1777,12 @@ fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
             eff
         }
         CascadeAction::SendPcShortcut(i) => {
-            if let Some(sc) = crate::viewer_menu::PC_SHORTCUTS.get(i) {
-                dismiss_popup_state(st);
-                window::send_chord(sc.scans);
-            }
-            MonEffect::Refresh
+            let Some(sc) = crate::viewer_menu::PC_SHORTCUTS.get(i) else { return MonEffect::Refresh };
+            dismiss_popup_state(st);
+            MonEffect::SendChord(sc.scans)
         }
-        CascadeAction::CreateVdisplayPreset { width, height, hz, follow } => {
-            if viewer_actions::create_vdisplay((!follow).then_some((width, height, hz))) {
-                dismiss_popup_state(st);
-            }
-            MonEffect::Refresh
-        }
+        CascadeAction::CreateVdisplayPreset { width, height, hz, follow } =>
+            MonEffect::CreatePreset((!follow).then_some((width, height, hz))),
     }
 }
 
@@ -1956,65 +1973,26 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     changed();
                     return LRESULT(0);
                 }
-                let (cascade_act, mon) = with(|s| {
+                let effect = with(|s| {
                     if is_cascade_active(s) {
                         let pt = POINT {
                             x: (lp.0 & 0xffff) as i16 as i32,
                             y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
                         };
                         let hit = s.cascade.hit_at(pt);
-                        let act = s
-                            .cascade
-                            .pressed
-                            .take()
+                        let action = s.cascade.pressed.take()
                             .filter(|i| hit == Some(*i))
-                            .and_then(|i| s.cascade.hits.get(i).and_then(|h| h.action.clone()));
-                        return (act, None);
+                            .and_then(|i| s.cascade.hits.get(i)?.action.clone())?;
+                        Some(run_cascade_action(s, action))
+                    } else {
+                        let action = s.mon_pressed.take()
+                            .filter(|i| mon_hit_at(s, lp) == Some(*i))
+                            .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()))?;
+                        Some(run_mon_action(s, action))
                     }
-                    let mon = s
-                        .mon_pressed
-                        .take()
-                        .filter(|i| mon_hit_at(s, lp) == Some(*i))
-                        .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
-                    (None, mon)
-                })
-                .unwrap_or_default();
-                let effect = if let Some(action) = cascade_act {
-                    with(|s| run_cascade_action(s, action))
-                } else {
-                    mon.and_then(|action| with(|s| run_mon_action(s, action)))
-                };
-                match effect {
-                    Some(MonEffect::Toolbar(part)) => {
-                        if matches!(part, Part::Pin | Part::Full) {
-                            dismiss();
-                        }
-                        act(part);
-                    }
-                    Some(MonEffect::Select(index)) => {
-                        window::select_monitor_index(index);
-                        if !window::detached() { window::request_remote_windows(false); }
-                        changed();
-                    }
-                    Some(MonEffect::Detach(id, label, private)) => {
-                        crate::view::detach_display(id, label, private);
-                        window::request_remote_windows(false);
-                        changed();
-                    }
-                    Some(MonEffect::Minimize) => {
-                        dismiss();
-                        window::minimize();
-                    }
-                    Some(MonEffect::Disconnect) => {
-                        dismiss();
-                        window::disconnect();
-                    }
-                    Some(MonEffect::FilesOpenFolder(path)) => {
-                        let _ = crate::files::open_containing_folder(&path);
-                        changed();
-                    }
-                    Some(MonEffect::Refresh) => changed(),
-                    _ => repaint_pop_now(hwnd),
+                }).flatten();
+                if !effect.is_some_and(MonEffect::dispatch) {
+                    repaint_pop_now(hwnd);
                 }
                 LRESULT(0)
             }
