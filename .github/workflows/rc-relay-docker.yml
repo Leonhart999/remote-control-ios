@@ -153,9 +153,16 @@ jobs:
             gh release upload "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz \
               --repo "${{ github.repository }}" --clobber
           else
+            VERSION="${TAG#relay-}"
+            VERSION="${VERSION#v}"
+            PRERELEASE_FLAG=()
+            if [[ "${VERSION%%+*}" == *-* ]]; then
+              PRERELEASE_FLAG=(--prerelease)
+            fi
             gh release create "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz \
               --repo "${{ github.repository }}" \
               --latest=false \
+              "${PRERELEASE_FLAG[@]}" \
               --title "$TAG" \
               --notes "Self-hosted relay binary (Linux amd64/arm64) + Docker image (\`ghcr.io/peteroooooooo/rc-relay:latest\`)."
           fi
