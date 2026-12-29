@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "com.rc.harmonyos",
+    "bundleName": "com.rc.remotecontrol",
     "vendor": "Remote Control",
     "versionCode": 100500699,
     "versionName": "1.5.6",
