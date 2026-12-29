@@ -1595,7 +1595,8 @@ pub(super) fn paint_cascade_cached(
             );
             let is_pressed = pressed_depth == Some(depth);
             let base_a = if is_pressed { 0.78 } else { 0.90 };
-            c.round_alpha(&pr, px(8), Some((rgb(blue_pill), base_a * pill.alpha)), None);
+            let pill_r = (pr.right - pr.left).min(pr.bottom - pr.top) / 2;
+            c.round_alpha(&pr, pill_r, Some((rgb(blue_pill), base_a * pill.alpha)), None);
         }
 
         let (lead, check_w, icon_w, left_gutter) = card_columns(items, px);
@@ -1706,7 +1707,8 @@ pub(super) fn paint_cascade_cached(
                                 if light { 0xFF3B30 } else { 0xFF453A }
                             } else { blue_pill };
                             if hovered {
-                                c.round_alpha(&br, px(6), Some((rgb(tint), 1.0)), None);
+                                let br_r = (br.right - br.left).min(br.bottom - br.top) / 2;
+                                c.round_alpha(&br, br_r, Some((rgb(tint), 1.0)), None);
                             }
                             let ink = if button.disabled { glass_disabled_fg }
                                 else if hovered || is_hov { 0xffffff }
@@ -1733,7 +1735,8 @@ pub(super) fn paint_cascade_cached(
                         let pill_a = pill_here.map_or(0.0, |p| p.alpha);
                         let open_a = pal.glass_open.1 * (1.0 - pill_a).clamp(0.0, 1.0);
                         if open_a > 0.01 {
-                            c.round_alpha(&rr, px(8), Some((rgb(pal.glass_open.0), open_a)), None);
+                            let rr_r = (rr.right - rr.left).min(rr.bottom - rr.top) / 2;
+                            c.round_alpha(&rr, rr_r, Some((rgb(pal.glass_open.0), open_a)), None);
                         }
                     }
                     if rebuild_hits && !*disabled {

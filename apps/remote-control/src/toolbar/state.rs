@@ -31,7 +31,6 @@ pub(super) const CAP_W: i32 = 46;
 /// Full-screen Apple-style floating Acrylic bar height and top float margin.
 pub(super) const BAR_H: i32 = CAPTION;
 pub(super) const BAR_FLOAT_Y: i32 = 10;
-pub(super) const BAR_BTN_R: i32 = 5;
 pub(super) const BAR_TAB_W: i32 = 56;
 pub(super) const BAR_TAB_H: i32 = 4;
 pub(super) const BAR_TAB_Y: i32 = 4;

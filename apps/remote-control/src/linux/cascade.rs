@@ -506,7 +506,8 @@ fn paint_row_shell(
             None
         };
         if let Some(fill) = fill {
-            p.rect_filled(rect, CornerRadius::same(8), fill);
+            let pill_r = CornerRadius::same((rect.height().min(rect.width()) * 0.5).round() as u8);
+            p.rect_filled(rect, pill_r, fill);
         }
     }
     let fg = if disabled {
@@ -731,7 +732,8 @@ fn draw_trailing_pill(
             } else {
                 pal.chip_bg_for(on_glass)
             };
-            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+            let icon_r = CornerRadius::same((rect.height().min(rect.width()) * 0.5).round() as u8);
+            ui.painter().rect_filled(rect, icon_r, bg);
             paint_action_icon(ui.painter(), rect.center(), *icon, if resp.hovered() { pal.text } else { pal.text2 });
             resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then(|| action.clone())
         }

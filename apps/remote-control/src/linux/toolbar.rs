@@ -466,7 +466,7 @@ struct SessionTabs {
 }
 
 impl SessionTabs {
-    fn draw(&mut self, ui: &mut egui::Ui, row: Rect, pal: Palette, groups: &[TabGroup]) {
+    fn draw(&mut self, ui: &mut egui::Ui, row: Rect, pal: Palette, groups: &[TabGroup], on_glass: bool) {
         let active = SessionId(window::current_instance().session_id.load(Ordering::Acquire));
         let hosted = active.0 != 0;
         self.drop_zone = Some(row);
@@ -514,7 +514,8 @@ impl SessionTabs {
             let body = content.interact(hit, Id::new(("session-tab", id)), Sense::click_and_drag());
             let cross = content.interact(close, Id::new(("close-tab", id)), Sense::click());
             let p = content.painter();
-            p.rect_filled(tab, 6, if id == active { pal.open } else { pal.chip_bg });
+            let tab_r = CornerRadius::same((tab.height().min(tab.width()) * 0.5).round() as u8);
+            p.rect_filled(tab, tab_r, if id == active { pal.open_for(on_glass) } else { pal.chip_bg_for(on_glass) });
             let dot = match g.tab.tone { Tone::Good => pal.green, Tone::Fair => pal.amber, Tone::Bad => pal.red };
             p.circle_filled(Pos2::new(tab.left() + 10.0, tab.center().y), 3.0, dot);
             let label = single_line(p, &g.tab.title, FontId::proportional(13.0), pal.text, g.name_w - 23.0);
@@ -533,7 +534,8 @@ impl SessionTabs {
                 let resp = content.interact(r, chip_id, sense);
                 let selected = chip.active && id == active;
                 if selected || (resp.hovered() && !chip.locked_by_privacy) {
-                    p.rect_filled(r, 4, if selected { pal.chip_on } else { pal.chip_hover });
+                    let chip_r = CornerRadius::same((r.height().min(r.width()) * 0.5).round() as u8);
+                    p.rect_filled(r, chip_r, if selected { pal.chip_on } else { pal.chip_hover_for(on_glass) });
                 }
                 let fg = if selected { pal.chip_on_fg } else if chip.locked_by_privacy { pal.text3 } else { pal.text2 };
                 p.text(r.center(), Align2::CENTER_CENTER, &chip.label, FontId::proportional(12.0), fg);
@@ -546,7 +548,10 @@ impl SessionTabs {
                     window::select_tab_display(id, chip.index, &chip.display_id);
                 }
             }
-            if cross.hovered() { p.rect_filled(close, 4, pal.chip_hover); }
+            if cross.hovered() {
+                let close_r = CornerRadius::same((close.height().min(close.width()) * 0.5).round() as u8);
+                p.rect_filled(close, close_r, pal.chip_hover_for(on_glass));
+            }
             p.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), pal.text2);
             if cross.clicked() || cross.middle_clicked() || body.middle_clicked() {
                 window::tab_action(TabAction::Close(id));
@@ -595,7 +600,10 @@ impl SessionTabs {
         if !add_visible { return; }
         let add = Rect::from_center_size(Pos2::new(clip.right() + 15.0, row.center().y), vec2(26.0, 26.0));
         let resp = ui.interact(add, Id::new("add-session"), Sense::click());
-        if resp.hovered() { ui.painter().rect_filled(add, 6, pal.hover); }
+        if resp.hovered() {
+            let add_r = CornerRadius::same((add.height().min(add.width()) * 0.5).round() as u8);
+            ui.painter().rect_filled(add, add_r, pal.hover_for(on_glass));
+        }
         ui.painter().text(add.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.text);
         if resp.on_hover_text(tr("返回大厅", "Show Lobby")).clicked() {
             crate::viewer_host_ipc::show_lobby();
@@ -1010,7 +1018,7 @@ impl ToolbarUi {
                 let group_right = (group_left + controls_w).min(caps_left);
                 let row = Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(left_end, bar.bottom()));
                 if !groups.is_empty() && left_w > 0.0 {
-                    self.tabs.draw(ui, row, pal, &groups);
+                    self.tabs.draw(ui, row, pal, &groups, false);
                 } else if !title.is_empty() {
                     let label = single_line(ui.painter(), &title, title_font, pal.text, left_w);
                     ui.painter().galley(Pos2::new(left, row.center().y - label.size().y * 0.5), label, pal.text);
@@ -1210,7 +1218,7 @@ impl ToolbarUi {
                     let (row, _) = ui.allocate_exact_size(vec2(width, BAR_H - 10.0), Sense::hover());
                     if !groups.is_empty() {
                         let tabs = Rect::from_min_size(row.min, vec2(tabs_w, row.height()));
-                        self.tabs.draw(ui, tabs, pal, &groups);
+                        self.tabs.draw(ui, tabs, pal, &groups, glass);
                     }
                     let controls = Rect::from_min_max(Pos2::new(row.left() + left_w, row.top()), row.max);
                     self.control_row(ui, controls, full_controls, info, pal, true, out);

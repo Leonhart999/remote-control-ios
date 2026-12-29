@@ -262,11 +262,7 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
     let btext = badge_text(look);
     for (part, r) in &lay.parts {
         let r = moved(r, 0, dy);
-        let pill_r = if glass && *part != Part::Badge {
-            px(BAR_BTN_R)
-        } else {
-            (r.right - r.left).min(r.bottom - r.top) / 2
-        };
+        let pill_r = (r.right - r.left).min(r.bottom - r.top) / 2;
         let hot = p.live && p.hover == Some(Hot::Part(*part));
         let down = hot && p.pressed == Some(Hot::Part(*part));
         match part {
@@ -558,6 +554,7 @@ fn draw_groups(
     let cy = h / 2;
     let top = px(4);
     let bottom = h - top;
+    let glass = c.is_glass();
     let hover = p.hover.filter(|_| p.live && !drag.is_some_and(|d| d.active && d.display_id.is_some()));
     let sw = (p.pf)(1.15);
     for (offset, (tab, width)) in tabs.iter().zip(widths).enumerate() {
@@ -571,13 +568,20 @@ fn draw_groups(
         let color = if active { pal.primary } else { pal.text };
         let alpha = if active { 0.14 } else if hot { 0.10 } else { 0.045 };
         let outline = dragged.is_some_and(|d| d.display_id.is_none()).then(|| (rgb(pal.primary), 1.0, 1));
-        c.round_alpha(&group, px(6), Some((rgb(color), alpha)), outline);
+        let group_r = (group.right - group.left).min(group.bottom - group.top) / 2;
+        c.round_alpha(&group, group_r, Some((rgb(color), alpha)), outline);
         c.circle(x + px(10), cy, px(3).max(2), Some(rgb(tone_color(tab.tone, pal))), None);
         let cr = rect(group.right - px(22), cy - px(9), group.right - px(4), cy + px(9));
         if hosted {
             if hover == Some(close) {
-                let bg = if p.pressed == Some(close) { pal.down } else { pal.chip_hover };
-                c.round(&cr, px(4), Some(rgb(bg)), None);
+                let cr_r = (cr.right - cr.left).min(cr.bottom - cr.top) / 2;
+                if glass {
+                    let (col, a) = if p.pressed == Some(close) { pal.glass_down } else { pal.glass_hover };
+                    c.round_alpha(&cr, cr_r, Some((rgb(col), a)), None);
+                } else {
+                    let bg = if p.pressed == Some(close) { pal.down } else { pal.chip_hover };
+                    c.round(&cr, cr_r, Some(rgb(bg)), None);
+                }
             }
             let fg = rgb(if hover == Some(close) { pal.text } else if hot || active { pal.text3 }
                 else { mix(pal.text3, pal.bar_bg, 0.38) });
@@ -610,14 +614,15 @@ fn draw_groups(
             let key = Hot::Screen(tab.id, screen.index);
             let selected = screen.active && active;
             let enabled = !screen.locked_by_privacy || screen.active;
+            let chip_r = (r.right - r.left).min(r.bottom - r.top) / 2;
             if let Some(drag) = dragged.filter(|d| d.display_id.as_deref() == Some(screen.display_id.as_str())
                 && screens.iter().filter(|s| s.display_id == screen.display_id).count() == 1) {
                 let tint = rgb(pal.primary);
                 let alpha = if drag.detached_zone { 0.38 } else { 0.18 };
-                c.round_alpha(&r, px(4), Some((tint, alpha)), Some((tint, 1.0, 1)));
+                c.round_alpha(&r, chip_r, Some((tint, alpha)), Some((tint, 1.0, 1)));
             } else if selected || (enabled && hover == Some(key)) {
                 let alpha = if selected { 0.32 } else if p.pressed == Some(key) { 0.23 } else { 0.14 };
-                c.round_alpha(&r, px(4), Some((rgb(if selected { pal.primary } else { pal.text }), alpha)), None);
+                c.round_alpha(&r, chip_r, Some((rgb(if selected { pal.primary } else { pal.text }), alpha)), None);
             }
             let fg = if !enabled { pal.text3 } else if selected || hover == Some(key) { pal.text } else { pal.text2 };
             let number;
@@ -639,7 +644,13 @@ fn draw_groups(
     if add {
         let r = rect(x, top, x + px(26), bottom);
         if hover == Some(Hot::TabAdd) {
-            c.round(&r, px(5), Some(rgb(if p.pressed == hover { pal.down } else { pal.hover })), None);
+            let add_r = (r.right - r.left).min(r.bottom - r.top) / 2;
+            if glass {
+                let (col, a) = if p.pressed == hover { pal.glass_down } else { pal.glass_hover };
+                c.round_alpha(&r, add_r, Some((rgb(col), a)), None);
+            } else {
+                c.round(&r, add_r, Some(rgb(if p.pressed == hover { pal.down } else { pal.hover })), None);
+            }
         }
         let cx = (r.left + r.right) as f32 / 2.0;
         let y = cy as f32;
@@ -1119,7 +1130,6 @@ pub(super) fn paint_files_panel(
     let pad_x = px(6);
     let inset_x = px(12);
     let row_h = px(30);
-    let row_r = px(8);
     let blue_pill = if light { 0x007AFF } else { 0x0A84FF };
     let mut y = r.top + px(8);
 
@@ -1148,7 +1158,8 @@ pub(super) fn paint_files_panel(
             let down = hot && st.mon_pressed == Some(idx);
             if hot {
                 let a = if down { 0.78 } else { 0.90 };
-                c.round_alpha(&rr, row_r, Some((rgb(blue_pill), a)), None);
+                let rr_r = (rr.right - rr.left).min(rr.bottom - rr.top) / 2;
+                c.round_alpha(&rr, rr_r, Some((rgb(blue_pill), a)), None);
             }
             hot
         } else {
@@ -1233,7 +1244,8 @@ pub(super) fn paint_files_panel(
                 let down = hot && st.mon_pressed == Some(idx);
                 if hot {
                     let a = if down { 0.78 } else { 0.90 };
-                    c.round_alpha(&item_r, row_r, Some((rgb(blue_pill), a)), None);
+                    let item_r_rad = (item_r.right - item_r.left).min(item_r.bottom - item_r.top) / 2;
+                    c.round_alpha(&item_r, item_r_rad, Some((rgb(blue_pill), a)), None);
                 }
                 hot
             } else {
@@ -1318,7 +1330,8 @@ pub(super) fn paint_files_panel(
             let down = hot && st.mon_pressed == Some(idx);
             if hot {
                 let a = if down { 0.78 } else { 0.90 };
-                c.round_alpha(&br, px(6), Some((rgb(blue_pill), a)), None);
+                let br_r = (br.right - br.left).min(br.bottom - br.top) / 2;
+                c.round_alpha(&br, br_r, Some((rgb(blue_pill), a)), None);
             }
             c.text(&br, label, fonts.small, rgb(if hot { 0xffffff } else { text2 }), true);
             hits.push((action, br));
