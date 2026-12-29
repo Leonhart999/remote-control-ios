@@ -217,6 +217,7 @@ fn image_from_data_bounded(data: &NSData, is_png: bool, input_limit: usize, conv
 /// the clipboard worker thread, UI helpers (`get_text`/`set_text`/`copy_image`),
 /// and parallel unit tests.
 static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+static REMOTE_WRITE_COUNT: Mutex<Option<isize>> = Mutex::new(None);
 
 fn with_general_pasteboard<R>(f: impl FnOnce(&NSPasteboard) -> R) -> R {
     let _guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,6 +744,10 @@ fn retire_on_disconnect<P>(held: &mut Option<Offer>, pending_next: &mut Option<P
     held.take();
 }
 
+fn should_reset_seen_on_activate(active: Option<u64>, remote_write_count: Option<isize>, count: isize) -> bool {
+    active.is_some() && remote_write_count == Some(count)
+}
+
 fn take_local_change<P>(now: isize, seen: &mut isize, pending_next: &mut Option<P>, held: &mut Option<Offer>) -> bool {
     if now == *seen { return false; }
     *seen = now;
@@ -804,7 +809,10 @@ impl Clipboard {
                         synced = None;
                         pending_next = None;
                         held.take();
-                        seen = pb.changeCount();
+                        let count = pb.changeCount();
+                        if should_reset_seen_on_activate(active, *REMOTE_WRITE_COUNT.lock().unwrap(), count) {
+                            seen = count;
+                        }
                     }
                     let Some(active) = active else { return true };
                     let current = || !stopping.load(Ordering::Acquire) && epoch() == Some(active);
@@ -838,14 +846,21 @@ impl Clipboard {
                             pending_next = None;
                             held.take();
                             match write_owned(pb, &c, &mut seen, &mut ready, current) {
-                                Ok(count) => { seen = count; synced = Some(c.digest()); }
+                                Ok(count) => {
+                                    *REMOTE_WRITE_COUNT.lock().unwrap() = Some(count);
+                                    seen = count;
+                                    synced = Some(c.digest());
+                                }
                                 Err(e) => log!("clipboard: {e:#}"),
                             }
                         }
                     }
                     let _ = retire_stale_offer(pb, &mut held, &mut synced, Some(&stopping));
                     // Do not clear the board out from under an accepted replacement.
-                    if held.is_none() && let Some(count) = retire_stale_offer(pb, &mut ready, &mut synced, Some(&stopping)) { seen = count; }
+                    if held.is_none() && let Some(count) = retire_stale_offer(pb, &mut ready, &mut synced, Some(&stopping)) {
+                        *REMOTE_WRITE_COUNT.lock().unwrap() = Some(count);
+                        seen = count;
+                    }
                     if pb.changeCount() == seen && let Some(r) = pending_next.take() {
                         let entries = Arc::clone(&r.entries);
                         match start_or_queue(
@@ -882,6 +897,7 @@ impl Clipboard {
                             anyhow::ensure!(current(), "clipboard tab changed");
                             anyhow::ensure!(seen == expected, "clipboard changed while staging");
                             let count = publish(pb, &p.paths, &mut seen, &mut synced, &mut ready)?;
+                            *REMOTE_WRITE_COUNT.lock().unwrap() = Some(count);
                             p.stage.published = Some(p.paths);
                             Ok((count, p.stage))
                         });
@@ -962,6 +978,13 @@ mod paste_tests {
     fn transfer_budget_keeps_ten_minute_floor_and_scales_for_large_offers() {
         assert_eq!(transfer_budget(1 << 20), Duration::from_secs(600));
         assert_eq!(transfer_budget(1 << 30), Duration::from_secs(16_384));
+    }
+
+    #[test]
+    fn tab_switch_distinguishes_remote_write_from_local_finder_copy() {
+        assert!(should_reset_seen_on_activate(Some(2), Some(17), 17));
+        assert!(!should_reset_seen_on_activate(Some(2), Some(17), 18));
+        assert!(!should_reset_seen_on_activate(None, Some(17), 17));
     }
 
     #[tokio::test]

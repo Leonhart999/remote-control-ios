@@ -562,13 +562,9 @@ fn focus_session(instance: &Arc<WindowInstance>, focused: bool) {
     if let Some(state) = instance.state.get() {
         state.focused.store(focused, Ordering::Release);
     }
-    if let Some(tab) = instance.tab_clipboard.get() {
-        if focused {
-            ACTIVE_HOST.set(Some(HostWindowId(instance.host_window_id.load(Ordering::Acquire))));
-            tab.activate();
-        } else {
-            tab.release();
-        }
+    if focused && let Some(tab) = instance.tab_clipboard.get() {
+        ACTIVE_HOST.set(Some(HostWindowId(instance.host_window_id.load(Ordering::Acquire))));
+        tab.activate();
     }
 }
 
@@ -576,11 +572,12 @@ fn update_workspace(edit: impl FnOnce(&mut TabWorkspace<Arc<WindowInstance>>)) {
     let before = visible_sessions();
     WORKSPACE.with_borrow_mut(edit);
     let after = visible_sessions();
-    for (host, instance) in before {
-        if after.iter().any(|(next, view)| host == *next && Arc::ptr_eq(view, &instance)) { continue; }
+    for (host, instance) in &before {
+        if after.iter().any(|(next, view)| host == next && Arc::ptr_eq(view, instance)) { continue; }
         instance.dock.lock().unwrap().pending.take();
-        focus_session(&instance, false);
-        if !after.iter().any(|(_, view)| Arc::ptr_eq(view, &instance)) {
+        focus_session(instance, false);
+        if !after.iter().any(|(_, view)| Arc::ptr_eq(view, instance)) {
+            if let Some(tab) = instance.tab_clipboard.get() { tab.release(); }
             instance.tab_visible.store(false, Ordering::Release);
             instance.audio().set_tab_muted(true);
         }
@@ -591,6 +588,11 @@ fn update_workspace(edit: impl FnOnce(&mut TabWorkspace<Arc<WindowInstance>>)) {
         instance.host_window_id.store(host.0, Ordering::Release);
         if !instance.tab_visible.swap(true, Ordering::AcqRel) {
             instance.audio().set_tab_muted(false);
+        }
+        if let Some(tab) = instance.tab_clipboard.get() {
+            let was_active = tab.is_active();
+            tab.activate_if_unowned();
+            if !was_active && tab.is_active() { crate::clipboard::sync_on_focus(); }
         }
     }
     if !after.iter().any(|(host, _)| Some(*host) == ACTIVE_HOST.get()) {
@@ -4301,6 +4303,9 @@ mod tests {
         focus_session(&b.0, true);
         let b_clip = b.tab_clipboard().unwrap();
         assert!(b_clip.is_active());
+        let epoch = b_clip.epoch();
+        focus_session(&b.0, false);
+        assert_eq!(b_clip.epoch(), epoch, "native blur keeps clipboard ownership");
         b.0.dock.lock().unwrap().pending = Some(PendingDock {
             ticket: 1, display: "B".into(), at: Instant::now(), child: Some((1, Weak::new())),
         });

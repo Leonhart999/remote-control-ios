@@ -471,9 +471,6 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
-                if let Some(tab) = win.tab_clipboard.get() {
-                    tab.release();
-                }
                 deactivate();
             } else {
                 super::tab_host::on_window_activated(hwnd);

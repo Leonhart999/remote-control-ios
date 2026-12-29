@@ -104,6 +104,12 @@ impl TabClipboard {
             self.active_session.store(self.id.0, Ordering::Release);
         }
     }
+    pub(crate) fn activate_if_unowned(&self) {
+        if self.active_session.load(Ordering::Acquire) == 0 {
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+            let _ = self.active_session.compare_exchange(0, self.id.0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
     pub(crate) fn release(&self) {
         let _ = self.active_session.compare_exchange(self.id.0, 0, Ordering::AcqRel, Ordering::Acquire);
     }
@@ -120,12 +126,14 @@ struct ClipGate {
 }
 
 impl ClipGate {
+    fn sharing_enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
+
     fn open(&self) -> bool {
         self.epoch().is_some()
     }
 
     fn epoch(&self) -> Option<u64> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.sharing_enabled() {
             return None;
         }
         if let Some(tab) = self.tab.as_ref() {
@@ -289,6 +297,9 @@ impl ClipSync {
     }
 
     fn is_enabled(&self) -> bool { self.gate.open() }
+
+    // A paste can outlive focus; only files already offered on this connection are served.
+    fn can_serve(&self) -> bool { self.gate.sharing_enabled() }
 
     pub fn set_enabled(&self, enabled: bool) {
         let mut order = self.order.lock().unwrap();
@@ -493,13 +504,13 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
                 let _ = send.reset(0u32.into());
                 return;
             }
-            let Some(sync) = sync.upgrade().filter(|s| s.is_enabled()) else {
+            let Some(sync) = sync.upgrade().filter(|s| s.can_serve()) else {
                 let _ = recv.stop(0u32.into());
                 let _ = send.reset(0u32.into());
                 return;
             };
             let t0 = Instant::now();
-            let lookup = |seq, index| sync.is_enabled().then(|| sync.served_path(seq, index)).flatten();
+            let lookup = |seq, index| sync.can_serve().then(|| sync.served_path(seq, index)).flatten();
             match clipfiles::serve(send, recv, lookup, sync.service).await {
                 Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
                 Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
@@ -642,6 +653,41 @@ mod tests {
         assert!(b.epoch().is_some());
         b.release();
         assert!(b.epoch().is_none());
+    }
+
+    #[test]
+    fn serving_offered_files_respects_sharing_even_after_tab_release() {
+        use super::{AtomicBool, ClipGate, Ordering, TabClipboard};
+        let tab = TabClipboard::new(crate::tabs::SessionId(1), Arc::default());
+        let gate = ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: Some(tab.clone()) };
+        tab.activate();
+        tab.release();
+        assert!(!gate.open());
+        assert!(gate.sharing_enabled());
+        gate.enabled.store(false, Ordering::Release);
+        assert!(!gate.sharing_enabled());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn claim_only_an_unowned_tab_and_advance_epoch_only_when_claimed() {
+        use super::TabClipboard;
+        use crate::tabs::SessionId;
+        let owner = Arc::default();
+        let a = TabClipboard::new(SessionId(1), Arc::clone(&owner));
+        let b = TabClipboard::new(SessionId(2), owner);
+        a.activate_if_unowned();
+        assert_eq!(a.epoch(), Some(1));
+        a.activate_if_unowned();
+        b.activate_if_unowned();
+        assert_eq!(a.epoch(), Some(1));
+        assert_eq!(b.epoch(), None);
+        a.release();
+        b.activate_if_unowned();
+        assert_eq!(b.epoch(), Some(1));
+        b.release();
+        a.activate_if_unowned();
+        assert_eq!(a.epoch(), Some(2));
     }
 
     #[test]

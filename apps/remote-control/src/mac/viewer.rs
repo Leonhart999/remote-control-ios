@@ -4680,7 +4680,7 @@ fn poll_window(group: &mut GroupWindows, minimize: Option<bool>) {
             return;
         }
         if changed { refresh_chrome(); }
-        if win.isKeyWindow() { tab.activate(); }
+        if win.isKeyWindow() { tab.activate(); } else { tab.activate_if_unowned(); }
         // A tab can join a full-screen group after AppKit sent the transition.
         let full = win.styleMask().contains(NSWindowStyleMask::FullScreen);
         if !instance.viewer.transition.load(Ordering::Acquire)

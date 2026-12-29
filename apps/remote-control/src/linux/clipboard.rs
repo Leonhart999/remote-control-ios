@@ -7,7 +7,7 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread::{JoinHandle, Thread},
     time::Duration,
 };
@@ -164,15 +164,21 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
-struct WaylandWorkerEntry {
-    worker_id: u64,
+struct ClipboardWorkerEntry {
     focus_sync: Arc<AtomicBool>,
     thread: Thread,
 }
 
 static WAYLAND_CLIPBOARD: Mutex<Option<smithay_clipboard::Clipboard>> = Mutex::new(None);
-static WAYLAND_WORKERS: Mutex<Vec<WaylandWorkerEntry>> = Mutex::new(Vec::new());
-static NEXT_WAYLAND_WORKER: AtomicU64 = AtomicU64::new(1);
+static CLIPBOARD_WORKERS: Mutex<Vec<ClipboardWorkerEntry>> = Mutex::new(Vec::new());
+static HOSTED_REMOTE_DIGEST: Mutex<Option<u64>> = Mutex::new(None);
+
+// A remote write is shared provenance; observing a local copy is per tab.
+fn local_copy_changed(remote: &mut Option<u64>, local_synced: &mut Option<u64>, digest: Option<u64>) -> bool {
+    if remote.is_some() && digest == *remote { return false; }
+    *remote = None;
+    digest != std::mem::replace(local_synced, digest)
+}
 
 /// One clipboard attachment per event loop, independent of its windows.
 pub(crate) struct SharedClipboardOwner {
@@ -197,10 +203,7 @@ impl Drop for SharedClipboardOwner {
 }
 
 pub(crate) fn sync_on_focus() {
-    if !is_wayland() {
-        return;
-    }
-    let workers = WAYLAND_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let workers = CLIPBOARD_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     for entry in workers.iter() {
         entry.focus_sync.store(true, Ordering::Release);
         entry.thread.unpark();
@@ -359,31 +362,20 @@ impl Clipboard {
             baseline = true;
         }
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
-            // Every hosted tab observes the same OS clipboard. A tab gaining focus
-            // must not forward a previous tab's remote write as a fresh local copy.
-            static HOSTED_DIGEST: Mutex<Option<u64>> = Mutex::new(None);
-            let private_digest = Mutex::new(initial_digest);
-            let synced = if owner.is_some() { &HOSTED_DIGEST } else { &private_digest };
-            if !wayland && owner.as_ref().is_some_and(TabOwner::is_active) {
-                *synced.lock().unwrap() = initial_digest;
-            }
-            let wayland_entry = if wayland {
-                let worker_id = NEXT_WAYLAND_WORKER.fetch_add(1, Ordering::Relaxed);
-                let focus_sync = Arc::new(AtomicBool::new(false));
-                WAYLAND_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(WaylandWorkerEntry {
-                    worker_id,
-                    focus_sync: Arc::clone(&focus_sync),
-                    thread: std::thread::current(),
-                });
-                Some((worker_id, focus_sync))
-            } else {
-                None
-            };
+            let private_remote = Mutex::new(None);
+            let remote_digest = if owner.is_some() { &HOSTED_REMOTE_DIGEST } else { &private_remote };
+            let mut local_synced = initial_digest;
+            let mut previous_epoch = None;
+            let focus_sync = Arc::new(AtomicBool::new(false));
+            let thread = std::thread::current();
+            CLIPBOARD_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(ClipboardWorkerEntry {
+                focus_sync: focus_sync.clone(),
+                thread: thread.clone(),
+            });
             while !stop_bg.load(Ordering::Acquire) {
-                let epoch = owner.as_ref().map_or(Some(0), TabOwner::epoch);
                 let next = incoming.lock().unwrap().take();
                 if let Some((c, write_epoch)) = next {
-                    let mut synced = synced.lock().unwrap();
+                    let mut remote = remote_digest.lock().unwrap();
                     // Re-check tab ownership immediately before native clipboard write so late
                     // queued writes from backgrounded tabs are dropped cleanly.
                     if owner.as_ref().is_none_or(|tab| tab.epoch() == Some(write_epoch)) {
@@ -401,53 +393,43 @@ impl Clipboard {
                         match res {
                             Ok(()) => {
                                 baseline = true;
-                                *synced = Some(c.digest());
+                                local_synced = Some(c.digest());
+                                *remote = local_synced;
                                 log!("clipboard: set {}", c.describe());
                             }
                             Err(e) => log!("clipboard: {e:#}"),
                         }
                     }
                 }
-                if let Some((_, focus_sync)) = &wayland_entry {
-                    if focus_sync.swap(false, Ordering::AcqRel)
-                        && let Some(epoch) = epoch
-                        && let Some(c) = wayland_read_text().map(Content::Text)
+                let x11_changed = watch.as_ref().is_none_or(|w| w.take_changed());
+                let focus = focus_sync.swap(false, Ordering::AcqRel);
+                let epoch = owner.as_ref().map_or(Some(0), TabOwner::epoch);
+                let epoch_changed = epoch != previous_epoch;
+                previous_epoch = epoch;
+                if (focus || (!wayland && (epoch_changed || x11_changed))) && let Some(epoch) = epoch {
+                    let mut remote = remote_digest.lock().unwrap();
+                    let current = if wayland {
+                        wayland_read_text().map(|text| Some(Content::Text(text)))
+                    } else {
+                        read(watch.is_some()).ok()
+                    };
+                    if let Some(current) = current
+                        && owner.as_ref().is_none_or(|tab| tab.epoch() == Some(epoch))
                     {
-                        let digest = Some(c.digest());
-                        let mut synced = synced.lock().unwrap();
-                        if digest != *synced && owner.as_ref().is_none_or(|tab| tab.epoch() == Some(epoch)) {
-                            *synced = digest;
-                            if changed.send(Mutex::new(Some((c, epoch)))).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    std::thread::park();
-                } else {
-                    if let Some(epoch) = epoch
-                        && watch.as_ref().is_none_or(|w| w.take_changed())
-                        && let Ok(current) = read(watch.is_some())
-                    {
+                        let publish = baseline || (watch.is_some() && x11_changed);
+                        baseline = true;
                         let digest = current.as_ref().map(Content::digest);
-                        let mut synced = synced.lock().unwrap();
-                        if (!baseline || digest != *synced) && owner.as_ref().is_none_or(|tab| tab.epoch() == Some(epoch)) {
-                            let publish = baseline || watch.is_some(); // A real owner event is post-bind.
-                            baseline = true;
-                            *synced = digest;
-                            if publish && let Some(c) = current && changed.send(Mutex::new(Some((c, epoch)))).is_err() {
-                                break;
-                            }
+                        if local_copy_changed(&mut remote, &mut local_synced, digest)
+                            && publish && let Some(c) = current
+                            && changed.send(Mutex::new(Some((c, epoch)))).is_err()
+                        {
+                            break;
                         }
                     }
-                    std::thread::park_timeout(Duration::from_millis(300));
                 }
+                if wayland { std::thread::park(); } else { std::thread::park_timeout(Duration::from_millis(300)); }
             }
-            if let Some((worker_id, _)) = wayland_entry {
-                WAYLAND_WORKERS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|e| e.worker_id != worker_id);
-            }
+            CLIPBOARD_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.thread.id() != thread.id());
         })?;
         Ok(Clipboard { pending, stop, thread: Some(thread) })
     }
@@ -480,4 +462,71 @@ pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
         })?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_write_does_not_echo_across_tabs() {
+        let mut remote = Some(7);
+        let (mut a, mut b) = (Some(7), None);
+        assert!(!local_copy_changed(&mut remote, &mut b, Some(7)));
+        assert!(!local_copy_changed(&mut remote, &mut a, Some(7)));
+        assert_eq!(remote, Some(7));
+        // B never received 7. Once A observes a different local copy, a new
+        // local copy of 7 must still be deliverable to B.
+        assert!(local_copy_changed(&mut remote, &mut a, Some(8)));
+        assert!(local_copy_changed(&mut remote, &mut b, Some(7)));
+    }
+
+    #[test]
+    fn new_local_copy_is_forwarded_once_per_tab() {
+        let mut remote = Some(7);
+        let (mut a, mut b) = (Some(7), Some(7));
+        assert!(local_copy_changed(&mut remote, &mut a, Some(8)));
+        assert_eq!(remote, None);
+        assert!(!local_copy_changed(&mut remote, &mut a, Some(8)));
+        assert!(local_copy_changed(&mut remote, &mut b, Some(8)));
+        assert!(!local_copy_changed(&mut remote, &mut b, Some(8)));
+        assert!(local_copy_changed(&mut remote, &mut b, Some(7)));
+    }
+
+    #[tokio::test]
+    #[ignore = "writes dummy text; run only on an isolated X11 display"]
+    async fn x11_hosted_workers_share_only_remote_provenance() {
+        use tokio::time::{sleep, timeout};
+        let limit = Duration::from_secs(3);
+        assert!(!is_wayland() && X11Watch::open().is_some());
+        set_text("baseline".into()).unwrap();
+        let active = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let open = |id| {
+            let tab = TabOwner::new(crate::tabs::SessionId(id), active.clone());
+            let (tx, rx) = watch::channel(Mutex::new(None));
+            let worker = Clipboard::start_with_owner(tx, false, Some(tab.clone())).unwrap();
+            (tab, worker, rx)
+        };
+        let (a, worker_a, mut from_a) = open(1);
+        let (b, _worker_b, mut from_b) = open(2);
+        a.activate();
+        worker_a.set(Content::Text("remote A".into()), a.epoch().unwrap());
+        timeout(limit, async {
+            while get_text().as_deref() != Some("remote A") { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+
+        b.activate();
+        sync_on_focus();
+        assert!(timeout(Duration::from_millis(450), from_b.changed()).await.is_err());
+        assert!(!from_a.has_changed().unwrap());
+
+        let local = Content::Text("local copy".into());
+        set_text("local copy".into()).unwrap();
+        timeout(limit, from_b.changed()).await.unwrap().unwrap();
+        assert_eq!(*from_b.borrow_and_update().lock().unwrap(), Some((local.clone(), b.epoch().unwrap())));
+        a.activate();
+        sync_on_focus();
+        timeout(limit, from_a.changed()).await.unwrap().unwrap();
+        assert_eq!(*from_a.borrow_and_update().lock().unwrap(), Some((local, a.epoch().unwrap())));
+    }
 }

@@ -250,9 +250,9 @@ pub(super) fn on_window_activated(hwnd: HWND) {
             {
                 if !session.detached.is_pinned() {
                     host.active_window = Some(host_id);
-                }
-                if let Some(tc) = session.tab_clipboard.get() {
-                    tc.activate();
+                    if let Some(tc) = session.tab_clipboard.get() {
+                        tc.activate();
+                    }
                 }
             }
         }
@@ -306,13 +306,21 @@ fn drain_commands() {
             UiCommand::Reveal(id) => reveal_session_on_ui(id, true),
             UiCommand::Connected(id) => reveal_session_on_ui(id, false),
             UiCommand::ClipboardBound(id) => {
-                let hwnd = TAB_HOST.with_borrow(|host| {
+                let target = TAB_HOST.with_borrow(|host| {
                     let host = host.as_ref()?;
                     let window = host.workspace.window_for(id)?;
-                    (host.workspace.group(window)?.active() == Some(id)).then_some(host.windows.get(&window)?.hwnd)
+                    if host.workspace.group(window)?.active() != Some(id) {
+                        return None;
+                    }
+                    let session = host.workspace.session(id)?.clone();
+                    Some((host.windows.get(&window)?.hwnd, session))
                 });
-                if let Some(hwnd) = hwnd {
-                    on_window_activated(hwnd);
+                if let Some((hwnd, session)) = target {
+                    if unsafe { GetForegroundWindow() == hwnd } {
+                        on_window_activated(hwnd);
+                    } else if let Some(tc) = session.tab_clipboard.get() {
+                        tc.activate_if_unowned();
+                    }
                 }
             }
             UiCommand::AttachRender(id) => attach_render_on_ui(id),
@@ -451,6 +459,8 @@ fn activate_tab_on_ui(
             unsafe {
                 let _ = SetFocus(Some(picture));
             }
+        } else if let Some(tc) = session.tab_clipboard.get() {
+            tc.activate_if_unowned();
         }
         show_title(hwnd);
         placement::place_picture(hwnd);
@@ -534,7 +544,9 @@ fn open_session_on_ui(
         let (sid, host_id) = host.workspace.open(session.clone(), OpenTarget::NewWindow, None);
         session.session_id.store(sid.0, Ordering::Release);
         session.host_window_id.store(host_id.0, Ordering::Release);
-        let _ = session.tab_clipboard.set(TabClipboard::new(sid, Arc::clone(&WORKSPACE_CLIPBOARD_OWNER)));
+        if !is_detached {
+            let _ = session.tab_clipboard.set(TabClipboard::new(sid, Arc::clone(&WORKSPACE_CLIPBOARD_OWNER)));
+        }
         (sid, host_id)
     });
 
@@ -574,7 +586,11 @@ fn open_session_on_ui(
             });
             session.tab_visible.store(true, Ordering::Release);
             session.audio().set_tab_muted(false);
-            on_window_activated(win_hwnd);
+            if unsafe { GetForegroundWindow() == win_hwnd } {
+                on_window_activated(win_hwnd);
+            } else if let Some(tc) = session.tab_clipboard.get() {
+                tc.activate_if_unowned();
+            }
             Ok(())
         }
         Err(e) => {

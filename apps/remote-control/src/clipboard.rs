@@ -16,7 +16,7 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicIsize, mpsc},
     thread::JoinHandle,
     time::Duration,
 };
@@ -294,6 +294,7 @@ fn fill_dib(img: &Image, out: &mut [u8]) {
 
 static SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_SET: u32 = WM_APP + 1;
+const WM_APP_SYNC: u32 = WM_APP + 2;
 const DEBOUNCE_TIMER: usize = 1;
 /// Apps often update the clipboard in several steps; read once it settles.
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -304,26 +305,63 @@ const RETRIES: u8 = 5;
 pub(crate) struct Selection {
     active: Option<crate::tabs::SessionId>,
     epoch: u64,
-    sequence: u32,
+    remote_seq: Option<u32>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TabOwner {
     pub(crate) id: crate::tabs::SessionId,
     selection: Arc<Mutex<Selection>>,
+    wake_hwnd: Arc<AtomicIsize>,
 }
 
 impl TabOwner {
     pub(crate) fn new(id: crate::tabs::SessionId, selection: Arc<Mutex<Selection>>) -> Self {
-        Self { id, selection }
+        Self { id, selection, wake_hwnd: Arc::new(AtomicIsize::new(0)) }
     }
 
     pub(crate) fn activate(&self) {
-        let mut selected = self.selection.lock().unwrap();
-        if selected.active != Some(self.id) {
-            selected.epoch = selected.epoch.wrapping_add(1);
-            selected.sequence = unsafe { GetClipboardSequenceNumber() };
-            selected.active = Some(self.id);
+        let changed = {
+            let mut selected = self.selection.lock().unwrap();
+            if selected.active == Some(self.id) {
+                false
+            } else {
+                selected.epoch = selected.epoch.wrapping_add(1);
+                selected.active = Some(self.id);
+                true
+            }
+        };
+        if changed {
+            self.wake();
+        }
+    }
+
+    pub(crate) fn activate_if_unowned(&self) {
+        let changed = {
+            let mut selected = self.selection.lock().unwrap();
+            if selected.active.is_some() {
+                false
+            } else {
+                selected.epoch = selected.epoch.wrapping_add(1);
+                selected.active = Some(self.id);
+                true
+            }
+        };
+        if changed {
+            self.wake();
+        }
+    }
+
+    pub(crate) fn set_wake_hwnd(&self, hwnd: isize) {
+        self.wake_hwnd.store(hwnd, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wake(&self) {
+        let hwnd = self.wake_hwnd.load(std::sync::atomic::Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_SYNC, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -334,10 +372,10 @@ impl TabOwner {
         }
     }
 
-    fn snapshot(&self) -> Option<(u64, u32)> {
+    fn snapshot(&self) -> Option<(u64, Option<u32>)> {
         // OLE can reenter the STA while another write owns the selection.
         let selected = self.selection.try_lock().ok()?;
-        (selected.active == Some(self.id)).then_some((selected.epoch, selected.sequence))
+        (selected.active == Some(self.id)).then_some((selected.epoch, selected.remote_seq))
     }
 
     pub(crate) fn epoch(&self) -> Option<u64> {
@@ -367,6 +405,8 @@ struct ThreadState {
     owner: Option<TabOwner>,
     /// Ignore notifications/timers for a copy made before this binding.
     bind_sequence: u32,
+    /// Sequence number last sent to the other side.
+    last_sent_seq: Option<u32>,
     incoming: mpsc::Receiver<Command>,
     /// What both sides have: last sent or last set. Not sent again.
     synced: Option<(u64, u64)>,
@@ -381,15 +421,15 @@ impl ThreadState {
         self.owner.as_ref().map_or(Some(0), TabOwner::epoch)
     }
 
-    fn changed_epoch(&self) -> Option<u64> {
+    fn changed_epoch(&self) -> Option<(u64, u32)> {
         self.changed.as_ref()?;
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if sequence == self.bind_sequence {
+        if sequence == self.bind_sequence || Some(sequence) == self.last_sent_seq {
             return None;
         }
-        let Some(owner) = &self.owner else { return Some(0) };
-        let (epoch, baseline) = owner.snapshot()?;
-        (sequence != baseline).then_some(epoch)
+        let Some(owner) = &self.owner else { return Some((0, sequence)) };
+        let (epoch, remote_seq) = owner.snapshot()?;
+        (Some(sequence) != remote_seq).then_some((epoch, sequence))
     }
 }
 
@@ -431,7 +471,19 @@ impl Clipboard {
                     return;
                 }
             };
-            TS.set(Some(ThreadState { changed: None, owner, bind_sequence: 0, incoming: set_rx, synced: None, files: None, retries: 0 }));
+            if let Some(owner) = &owner {
+                owner.set_wake_hwnd(hwnd.0 as isize);
+            }
+            TS.set(Some(ThreadState {
+                changed: None,
+                owner,
+                bind_sequence: 0,
+                last_sent_seq: None,
+                incoming: set_rx,
+                synced: None,
+                files: None,
+                retries: 0,
+            }));
             let _ = ready_tx.send(Ok(hwnd.0 as isize));
             unsafe {
                 let mut msg = MSG::default();
@@ -659,8 +711,14 @@ fn write(hwnd: HWND, c: &Content, epoch: u64) -> Result<()> {
             let mut tries = 0;
             loop {
                 let result = {
-                    let _guard = owner.as_ref().map(|tab| tab.commit(epoch)).transpose()?;
-                    unsafe { OleSetClipboard(&obj) }
+                    let mut guard = owner.as_ref().map(|tab| tab.commit(epoch)).transpose()?;
+                    let result = unsafe { OleSetClipboard(&obj) };
+                    if result.is_ok() {
+                        if let Some(selected) = guard.as_mut() {
+                            selected.remote_seq = Some(unsafe { GetClipboardSequenceNumber() });
+                        }
+                    }
+                    result
                 };
                 let Err(e) = result else { break };
                 tries += 1;
@@ -684,10 +742,18 @@ fn replace_clipboard(
     hwnd: HWND, ui_budget: bool, grant: Option<(&TabOwner, u64)>, write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if ui_budget { open_ui(hwnd)?; } else { open(hwnd)?; }
-    let guard = grant.map(|(tab, epoch)| tab.commit(epoch)).transpose();
-    let result = match &guard {
-        Ok(_) => unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write()),
-        Err(e) => Err(anyhow!("{e}")),
+    let result = match grant {
+        Some((tab, epoch)) => match tab.commit(epoch) {
+            Ok(mut selected) => {
+                let result = unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write());
+                if result.is_ok() {
+                    selected.remote_seq = Some(unsafe { GetClipboardSequenceNumber() });
+                }
+                result
+            }
+            Err(e) => Err(anyhow!("{e}")),
+        },
+        None => unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write()),
     };
     unsafe { let _ = CloseClipboard(); }
     result
@@ -727,7 +793,7 @@ fn write_global(format: u32, size: usize, fill: impl FnOnce(&mut [u8])) -> Resul
 }
 
 fn on_settled(hwnd: HWND) {
-    let Some(epoch) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else { return };
+    let Some((epoch, sequence)) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else { return };
     // Our own write: the other side has it already.
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
         return;
@@ -764,18 +830,25 @@ fn on_settled(hwnd: HWND) {
         }
         ts.synced = Some((digest, epoch));
         if let Some(changed) = &ts.changed {
-            let _ = changed.send((content, epoch));
+            if changed.send((content, epoch)).is_ok() {
+                ts.last_sent_seq = Some(sequence);
+            }
         }
     });
 }
 
 /// OLE can re-enter the message pump; don't hold a RefCell borrow across a clear.
 fn clear_owned_files() {
-    if holds_ours()
-        && let Err(e) = unsafe { OleSetClipboard(None) }
-    {
-        log!("clipboard: could not clear remote files: {e}");
-        return;
+    let owner = TS.with_borrow(|ts| ts.as_ref()?.owner.clone());
+    if holds_ours() {
+        if let Err(e) = unsafe { OleSetClipboard(None) } {
+            log!("clipboard: could not clear remote files: {e}");
+            return;
+        }
+        if let Some(owner) = owner {
+            let mut selected = owner.selection.lock().unwrap();
+            selected.remote_seq = Some(unsafe { GetClipboardSequenceNumber() });
+        }
     }
     TS.with_borrow_mut(|ts| {
         if let Some(ts) = ts { ts.files = None; }
@@ -795,6 +868,7 @@ fn take_current_set(hwnd: HWND) -> Option<(Content, u64)> {
                     let ts = ts.as_mut().expect("clipboard thread running");
                     ts.changed = changed;
                     ts.bind_sequence = unsafe { GetClipboardSequenceNumber() };
+                    ts.last_sent_seq = None;
                     ts.synced = None;
                     ts.retries = 0;
                 });
@@ -818,6 +892,7 @@ fn on_set(hwnd: HWND) {
         Ok(()) => {
             TS.with_borrow_mut(|ts| {
                 if let Some(ts) = ts {
+                    ts.last_sent_seq = None;
                     ts.synced = Some((c.digest(), epoch));
                 }
             });
@@ -844,10 +919,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             on_settled(hwnd);
         }
         WM_APP_SET => on_set(hwnd),
+        WM_APP_SYNC => on_settled(hwnd),
         WM_DESTROY => unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
             // The other side's files cannot be pasted once the session is over.
             clear_owned_files();
+            TS.with_borrow(|ts| {
+                if let Some(owner) = ts.as_ref().and_then(|ts| ts.owner.as_ref()) {
+                    owner.set_wake_hwnd(0);
+                }
+            });
             TS.set(None);
             PostQuitMessage(0);
         },
@@ -867,7 +948,16 @@ mod tests {
         let (tx, incoming) = mpsc::channel();
         let (old, _old_rx) = tokio::sync::mpsc::unbounded_channel();
         let (new, _new_rx) = tokio::sync::mpsc::unbounded_channel();
-        TS.set(Some(ThreadState { changed: None, owner: None, bind_sequence: 0, incoming, synced: None, files: None, retries: 0 }));
+        TS.set(Some(ThreadState {
+            changed: None,
+            owner: None,
+            bind_sequence: 0,
+            last_sent_seq: None,
+            incoming,
+            synced: None,
+            files: None,
+            retries: 0,
+        }));
         let put = |binding: &Changes, text: &str| {
             tx.send(Command::Set(binding.clone(), Content::Text(text.into()), 0)).unwrap();
         };
@@ -897,6 +987,7 @@ mod tests {
             changed: None,
             owner: Some(owner.clone()),
             bind_sequence: 0,
+            last_sent_seq: None,
             incoming,
             synced: None,
             files: None,
@@ -917,6 +1008,75 @@ mod tests {
         tx.send(Command::Set(chan, Content::Text("active again".into()), new)).unwrap();
         assert_eq!(take_current_set(hwnd), Some((Content::Text("active again".into()), new)));
         unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    #[test]
+    fn activate_if_unowned_claims_idle_without_stealing_active_tab() {
+        let selection = Arc::new(Mutex::new(Selection::default()));
+        let first = TabOwner::new(crate::tabs::SessionId(1), selection.clone());
+        let second = TabOwner::new(crate::tabs::SessionId(2), selection.clone());
+
+        first.activate_if_unowned();
+        let first_epoch = first.epoch().unwrap();
+        assert_eq!(selection.lock().unwrap().active, Some(first.id));
+
+        second.activate_if_unowned();
+        assert_eq!(selection.lock().unwrap().active, Some(first.id));
+        assert_eq!(second.epoch(), None);
+
+        first.release();
+        second.activate_if_unowned();
+        assert_eq!(selection.lock().unwrap().active, Some(second.id));
+        assert!(second.epoch().unwrap() > first_epoch);
+    }
+
+    fn probe_state(owner: Option<TabOwner>, bind_sequence: u32, last_sent_seq: Option<u32>) -> ThreadState {
+        let (changed, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_tx, incoming) = mpsc::channel();
+        ThreadState {
+            changed: Some(changed),
+            owner,
+            bind_sequence,
+            last_sent_seq,
+            incoming,
+            synced: None,
+            files: None,
+            retries: 0,
+        }
+    }
+
+    #[test]
+    fn remote_sequence_blocks_echo_but_local_sequence_passes() {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let selection = Arc::new(Mutex::new(Selection::default()));
+        let owner = TabOwner::new(crate::tabs::SessionId(3), selection.clone());
+        owner.activate();
+        selection.lock().unwrap().remote_seq = Some(sequence);
+        let state = probe_state(Some(owner.clone()), sequence.wrapping_sub(1), None);
+        assert_eq!(state.changed_epoch(), None);
+
+        selection.lock().unwrap().remote_seq = Some(sequence.wrapping_sub(1));
+        assert_eq!(state.changed_epoch(), Some((owner.epoch().unwrap(), sequence)));
+    }
+
+    #[test]
+    fn last_sent_sequence_blocks_a_b_a_but_allows_updated_sequence() {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let mut state = probe_state(None, sequence.wrapping_sub(1), Some(sequence));
+        assert_eq!(state.changed_epoch(), None);
+
+        state.last_sent_seq = Some(sequence.wrapping_sub(1));
+        assert_eq!(state.changed_epoch(), Some((0, sequence)));
+    }
+
+    #[test]
+    fn bind_sequence_still_blocks_the_pre_bind_clipboard() {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let mut state = probe_state(None, sequence, None);
+        assert_eq!(state.changed_epoch(), None);
+
+        state.bind_sequence = sequence.wrapping_sub(1);
+        assert_eq!(state.changed_epoch(), Some((0, sequence)));
     }
 
     fn sample(w: u32, h: u32) -> Image {
