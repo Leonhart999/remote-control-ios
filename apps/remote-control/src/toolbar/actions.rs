@@ -1041,7 +1041,7 @@ fn submit_mon_create(st: &mut State) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Detach(String, String, bool), Toolbar(Part), Minimize, Disconnect }
+pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Detach(String, String, bool), Toolbar(Part), Minimize, Disconnect, FilesOpenFolder(std::path::PathBuf) }
 
 /// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
 pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
@@ -1259,9 +1259,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
                 let _ = handle.request(crate::files::FileCommand::Retry { job_id });
             }
         }
-        MonAction::FilesOpenFolder(path) => {
-            let _ = crate::files::open_containing_folder(&path);
-        }
+        MonAction::FilesOpenFolder(path) => return MonEffect::FilesOpenFolder(path),
     }
     MonEffect::Refresh
 }
@@ -2010,6 +2008,10 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     Some(MonEffect::Disconnect) => {
                         dismiss();
                         window::disconnect();
+                    }
+                    Some(MonEffect::FilesOpenFolder(path)) => {
+                        let _ = crate::files::open_containing_folder(&path);
+                        changed();
                     }
                     Some(MonEffect::Refresh) => changed(),
                     _ => repaint_pop_now(hwnd),

@@ -769,6 +769,12 @@ fn more_disconnect_and_minimize_defer_window_effects() {
         MonEffect::Detach("d1".into(), "Display 1".into(), false),
     );
     assert!(!st.monitor_menu);
+
+    let folder = std::path::PathBuf::from(r"C:\Downloads\demo.zip");
+    assert_eq!(
+        run_mon_action(&mut st, MonAction::FilesOpenFolder(folder.clone())),
+        MonEffect::FilesOpenFolder(folder),
+    );
 }
 
 fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {
