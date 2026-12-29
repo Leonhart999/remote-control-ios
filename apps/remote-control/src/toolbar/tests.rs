@@ -62,11 +62,15 @@ pub(super) fn test_state() -> State {
         tab_slots: Vec::new(),
         tab_viewport: TabViewport::default(),
         moving_single: false,
+        in_nc_move: false,
+        moving_merge_target: None,
         tab_drag: None,
         merge_preview: None,
+        merge_anim: None,
         pop_hwnd: HWND::default(),
         tip_hwnd: HWND::default(),
         tab_hwnd: HWND::default(),
+        proxy_hwnd: HWND::default(),
         bar_gpu_glass: false,
         pop_gpu_glass: false,
         tip_gpu_glass: false,
@@ -1155,4 +1159,118 @@ fn single_row_caption_keeps_devices_screens_and_controls_clickable() {
             assert!((badge.left + full.right - w).abs() <= 2);
         }
     }
+}
+
+#[test]
+fn merge_preview_anim_ease_out_cubic_and_120ms_open_100ms_collapse() {
+    use std::time::Duration;
+
+    assert!((eased(0.0) - 0.0).abs() < 1e-6);
+    assert!((eased(0.5) - 0.875).abs() < 1e-6);
+    assert!((eased(1.0) - 1.0).abs() < 1e-6);
+
+    let t0 = Instant::now();
+    let mut anim = MergePreviewAnim::open(1, "Host B".into(), Vec::new(), t0);
+    assert!(anim.is_opening());
+    assert!(!anim.is_settled());
+
+    // Halfway through 120ms open: ease_out_cubic(0.5) == 0.875.
+    assert!(anim.advance(t0 + Duration::from_millis(60)));
+    assert!((anim.progress - 0.875).abs() < 1e-4, "got {}", anim.progress);
+
+    // At 120ms: settled at 1.0.
+    assert!(!anim.advance(t0 + MERGE_OPEN_DURATION));
+    assert!((anim.progress - 1.0).abs() < 1e-6);
+    assert!(anim.is_settled());
+
+    // Collapse over 100ms: halfway (50ms) -> 1.0 - 0.875 = 0.125, settled at 100ms.
+    let t1 = t0 + Duration::from_millis(200);
+    anim.collapse(t1);
+    assert!(!anim.is_opening());
+    assert!(anim.advance(t1 + Duration::from_millis(50)));
+    assert!((anim.progress - 0.125).abs() < 1e-4, "got {}", anim.progress);
+    assert!(!anim.advance(t1 + MERGE_CLOSE_DURATION));
+    assert!((anim.progress - 0.0).abs() < 1e-6);
+
+    // Mid-flight reversal from collapsing back to opening preserves current progress.
+    let t2 = t1 + Duration::from_millis(200);
+    let mut rev = MergePreviewAnim::open(0, "Host C".into(), Vec::new(), t2);
+    assert!(!rev.advance(t2 + MERGE_OPEN_DURATION));
+    rev.collapse(t2 + Duration::from_millis(150));
+    rev.advance(t2 + Duration::from_millis(170));
+    let mid_p = rev.progress;
+    assert!(mid_p > 0.1 && mid_p < 0.9);
+    rev.set_target(2, "Host C".into(), Vec::new(), t2 + Duration::from_millis(170));
+    assert_eq!(rev.insert_idx, 2);
+    assert!(rev.is_opening());
+    assert!((rev.progress - mid_p).abs() < 1e-4);
+    assert!(!rev.advance(t2 + Duration::from_millis(170) + MERGE_OPEN_DURATION));
+    assert!((rev.progress - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn drop_index_hysteresis_prevents_midpoint_oscillation() {
+    use super::actions::drop_index_from_slots_with_hysteresis;
+    use crate::tabs::SessionId;
+
+    // Midpoints at 60, 164, 268.
+    let slots = vec![
+        (0, SessionId(1), rect(10, 4, 110, 32)),
+        (1, SessionId(2), rect(114, 4, 214, 32)),
+        (2, SessionId(3), rect(218, 4, 318, 32)),
+    ];
+    let hyst = MERGE_HYSTERESIS_DP;
+
+    // Active preview at index 1 holds across [60 - 6, 164 + 6).
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 53, Some(1), hyst), 0);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 54, Some(1), hyst), 1);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 60, Some(1), hyst), 1);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 164, Some(1), hyst), 1);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 169, Some(1), hyst), 1);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 170, Some(1), hyst), 2);
+
+    // Active preview at index 0 holds up to 60 + 6 - 1 = 65.
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 65, Some(0), hyst), 0);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 66, Some(0), hyst), 1);
+
+    // Active preview at trailing index 3 holds down to 268 - 6 = 262.
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 261, Some(3), hyst), 2);
+    assert_eq!(drop_index_from_slots_with_hysteresis(&slots, 262, Some(3), hyst), 3);
+}
+
+#[test]
+fn merge_ghost_layout_matches_committed_slot_at_full_progress() {
+    use crate::tabs::SessionId;
+
+    let px = |v: i32| v;
+    let mut c = Canvas::offscreen(800, CAPTION, rgb(PAL_DARK.bar_bg));
+    let font = c.font(px(IN_CAPTION.font), false);
+
+    let dragged = TabItem { id: SessionId(9), title: "Workstation".into(), screens: Vec::new() };
+    let real_w = group_width(&c, &px, font, &dragged);
+    let ghost_w = ghost_group_width(&c, &px, font, &dragged.title, &[]);
+    assert_eq!(ghost_w, real_w);
+
+    let gap = px(4);
+    let top = px(4);
+    let bottom = px(CAPTION) - top;
+    let slots = vec![
+        (0, SessionId(1), rect(6, top, 106, bottom)),
+        (1, SessionId(2), rect(110, top, 210, bottom)),
+    ];
+    let end_x = 214;
+    let right_limit = 600;
+
+    let g0 = compute_merge_ghost_layout(&slots, end_x, top, bottom, gap, right_limit, 1, ghost_w, 0.0);
+    assert_eq!(g0.shift_px, 0);
+    assert_eq!(g0.ghost_rect.left, 110);
+    assert_eq!(g0.ghost_rect.right, 110);
+
+    let g_mid = compute_merge_ghost_layout(&slots, end_x, top, bottom, gap, right_limit, 1, ghost_w, 0.5);
+    assert!(g_mid.shift_px > 0 && g_mid.shift_px < ghost_w + gap);
+
+    let g1 = compute_merge_ghost_layout(&slots, end_x, top, bottom, gap, right_limit, 1, ghost_w, 1.0);
+    assert_eq!(g1.ghost_rect, rect(110, top, 110 + real_w, bottom));
+    // Neighbor at index 1 slides right to land immediately after ghost + gap.
+    assert_eq!(slots[1].2.left + g1.shift_px, g1.ghost_rect.right + gap);
 }

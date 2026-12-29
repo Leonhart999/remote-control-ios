@@ -2704,6 +2704,7 @@ struct ActiveViewer {
     wheel_rem: (f64, f64),
     esc_down_at: Option<Instant>,
     next_repaint: Option<Instant>,
+    restored_logical_size: Option<(u32, u32)>,
 }
 
 struct ViewerApp {
@@ -2721,8 +2722,20 @@ impl ViewerApp {
     }
 
     fn init_viewer(&self, el: &ActiveEventLoop, instance: Arc<WindowInstance>, show: bool) -> Result<ActiveViewer> {
+        self.init_viewer_with_size(el, instance, show, None)
+    }
+
+    fn init_viewer_with_size(
+        &self,
+        el: &ActiveEventLoop,
+        instance: Arc<WindowInstance>,
+        show: bool,
+        size_override: Option<(u32, u32)>,
+    ) -> Result<ActiveViewer> {
         let state = instance.state().ok_or_else(|| anyhow!("viewer state missing"))?;
-        let (w, h) = if self.hosted {
+        let (w, h) = if let Some(size) = size_override {
+            size
+        } else if self.hosted {
             instance.size
         } else {
             *INITIAL_SIZE.lock().unwrap()
@@ -2809,6 +2822,7 @@ impl ViewerApp {
             wheel_rem: (0.0, 0.0),
             esc_down_at: None,
             next_repaint: None,
+            restored_logical_size: (!start_full).then_some((w, h)),
         })
     }
 
@@ -2853,7 +2867,7 @@ impl ViewerApp {
             self.clear_drag_hover();
             return;
         };
-        if x11_window_id(&source_viewer.window).is_none() {
+        if !source_viewer.toolbar.is_tab_dragging() || x11_window_id(&source_viewer.window).is_none() {
             self.clear_drag_hover();
             return;
         }
@@ -2877,12 +2891,19 @@ impl ViewerApp {
             if host == source { return None; }
             let viewer = self.windows.get(window)?;
             if viewer.window.is_minimized() == Some(true) { return None; }
+            let drop_zone = viewer.toolbar.tab_drop_zone()?;
+            let origin = viewer.window.inner_position().ok()?;
+            let ppp = viewer.ctx.pixels_per_point().max(1.0);
+            let approx = Pos2::new(
+                ((x - origin.x as f64) / ppp as f64) as f32,
+                ((y - origin.y as f64) / ppp as f64) as f32,
+            );
+            if !drop_zone.contains(approx) { return None; }
             let xid = x11_window_id(&viewer.window)?;
-            let local = x11_client_drop(xid, x, y, viewer.ctx.pixels_per_point())?;
-            viewer.toolbar.tab_drop_zone()?.contains(local).then_some(host)
+            let local = x11_client_drop(xid, x, y, ppp)?;
+            drop_zone.contains(local).then_some(host)
         });
-        let windows: Vec<_> = self.host_windows.iter().map(|(&host, &window)| (host, window)).collect();
-        for (host, window) in windows {
+        for (&host, &window) in &self.host_windows {
             if let Some(viewer) = self.windows.get_mut(&window) {
                 let hovered = Some(host) == target;
                 if viewer.toolbar.drop_hovered() != hovered {
@@ -2965,9 +2986,27 @@ impl ViewerApp {
                         workspace.session(id).cloned()
                     });
                     let Some(instance) = instance else { return };
+                    let (inherited_size, x11_drop_pos) = self.host_windows
+                        .get(&source)
+                        .and_then(|wid| self.windows.get(wid))
+                        .map(|from| {
+                            let size = from.restored_logical_size;
+                            let drop_pos = pos.and_then(|point| {
+                                x11_window_id(&from.window)?;
+                                let origin = from.window.inner_position().ok()?;
+                                let ppp = from.ctx.pixels_per_point();
+                                let x = origin.x + ((point.x - 80.0) * ppp).round() as i32;
+                                let y = origin.y + ((point.y - 16.0) * ppp).round() as i32;
+                                Some(PhysicalPosition::new(x, y))
+                            });
+                            (size, drop_pos)
+                        })
+                        .unwrap_or((None, None));
                     // Allocate the new presenter first. On failure the old window
                     // continues serving the connection with its original selection.
-                    let viewer = with_instance(instance.clone(), || self.init_viewer(el, instance, false));
+                    let viewer = with_instance(instance.clone(), || {
+                        self.init_viewer_with_size(el, instance, false, inherited_size)
+                    });
                     let viewer = match viewer {
                         Ok(viewer) => viewer,
                         Err(error) => {
@@ -2979,6 +3018,9 @@ impl ViewerApp {
                     let host = session_host(id).unwrap();
                     let window_id = viewer.window.id();
                     self.host_windows.insert(host, window_id);
+                    if let Some(outer_pos) = x11_drop_pos {
+                        viewer.window.set_outer_position(outer_pos);
+                    }
                     viewer.window.set_visible(true);
                     self.windows.insert(window_id, viewer);
                 }
@@ -3653,7 +3695,8 @@ impl ActiveViewer {
                     let current = SessionId(current_instance().session_id.load(Ordering::Acquire));
                     let Some(index) = tabs.iter().position(|tab| tab.id == current) else { return };
                     let Some(next) = adjacent_tab_index(index, tabs.len(), action == Action::PrevTab) else { return };
-                    self.release_input();
+                    self.lose_focus();
+                    self.sync_os_cursor();
                     tab_action(toolbar::TabAction::Select(tabs[next].id));
                 }
             },
@@ -3878,6 +3921,12 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                 let minimized =
                     size.width == 0 || size.height == 0 || v.window.is_minimized().unwrap_or(v.minimize_requested);
                 frame_slot().set_minimized(minimized);
+                if !minimized && !v.window.is_maximized() && v.window.fullscreen().is_none() {
+                    let scale = v.window.scale_factor().max(f64::EPSILON);
+                    let lw = (size.width as f64 / scale).round().max(1.0) as u32;
+                    let lh = (size.height as f64 / scale).round().max(1.0) as u32;
+                    v.restored_logical_size = Some((lw, lh));
+                }
                 let _ = v.egui_state.on_window_event(&v.window, &event);
                 v.window.request_redraw();
             }

@@ -426,7 +426,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     match msg {
         crate::toolbar::WM_APP_TAB_PREVIEW => {
             let index = (wparam.0 != usize::MAX).then_some(wparam.0);
-            crate::toolbar::set_tab_drop_preview(index);
+            crate::toolbar::set_tab_drop_preview(index, lparam.0 != 0);
             return LRESULT(0);
         }
         WM_COPYDATA => return LRESULT(unsafe { super::detached::receive_dock(hwnd, wparam, lparam) } as isize),
@@ -606,17 +606,19 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_DPICHANGED => {
             game_mouse::stop("DPI change");
-            unsafe {
-                let r = &*(lparam.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            if !super::ui_ctx().local.suppress_initial_dpi_resize.get() {
+                unsafe {
+                    let r = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             place_picture(hwnd);
             invalidate_caption(hwnd);

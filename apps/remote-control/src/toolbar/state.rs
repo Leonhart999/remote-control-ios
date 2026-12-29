@@ -67,6 +67,10 @@ pub(super) const TIMER_TIP: usize = 2;
 pub(super) const TIMER_AUTOHIDE: usize = 3;
 pub(super) const TIMER_FILES_AUTOCLOSE: usize = 4;
 pub(super) const TIMER_POP_ANIM: usize = 5;
+pub(super) const TIMER_MERGE_ANIM: usize = 6;
+pub(super) const MERGE_OPEN_DURATION: Duration = Duration::from_millis(120);
+pub(super) const MERGE_CLOSE_DURATION: Duration = Duration::from_millis(100);
+pub(super) const MERGE_HYSTERESIS_DP: i32 = 6;
 pub(super) const WM_APP_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_APP_FOLLOW: u32 = WM_APP + 2;
 pub(super) const WM_APP_STATS: u32 = WM_APP + 3;
@@ -432,6 +436,111 @@ pub(super) struct TabDragState {
     pub(super) drop_index: usize,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DragPreviewMeta {
+    pub(super) title: String,
+    pub(super) screen_labels: Vec<String>,
+}
+
+thread_local! {
+    static DRAG_PREVIEW_META: RefCell<DragPreviewMeta> = RefCell::new(DragPreviewMeta::default());
+}
+
+pub(super) fn set_drag_preview_meta(meta: DragPreviewMeta) {
+    DRAG_PREVIEW_META.with(|cell| *cell.borrow_mut() = meta);
+}
+
+pub(super) fn drag_preview_meta() -> DragPreviewMeta {
+    DRAG_PREVIEW_META.with(|cell| cell.borrow().clone())
+}
+
+/// Animated gap + ghost tab pill state for cross-window drag-to-merge preview.
+#[derive(Clone, Debug)]
+pub(super) struct MergePreviewAnim {
+    pub(super) insert_idx: usize,
+    pub(super) title: String,
+    pub(super) screen_labels: Vec<String>,
+    pub(super) start_progress: f32,
+    pub(super) target_progress: f32,
+    pub(super) started_at: Instant,
+    /// Current eased openness `0.0..=1.0`.
+    pub(super) progress: f32,
+}
+
+impl MergePreviewAnim {
+    pub(super) fn open(insert_idx: usize, title: String, screen_labels: Vec<String>, now: Instant) -> Self {
+        Self {
+            insert_idx,
+            title,
+            screen_labels,
+            start_progress: 0.0,
+            target_progress: 1.0,
+            started_at: now,
+            progress: 0.0,
+        }
+    }
+
+    pub(super) fn is_opening(&self) -> bool {
+        self.target_progress > 0.5
+    }
+
+    pub(super) fn is_settled(&self) -> bool {
+        (self.progress - self.target_progress).abs() < 1e-4
+    }
+
+    pub(super) fn set_target(
+        &mut self,
+        insert_idx: usize,
+        title: String,
+        screen_labels: Vec<String>,
+        now: Instant,
+    ) {
+        self.advance(now);
+        self.insert_idx = insert_idx;
+        self.title = title;
+        self.screen_labels = screen_labels;
+        if self.target_progress < 0.5 {
+            self.start_progress = self.progress;
+            self.target_progress = 1.0;
+            self.started_at = now;
+        }
+    }
+
+    pub(super) fn collapse(&mut self, now: Instant) {
+        self.advance(now);
+        if self.target_progress > 0.5 {
+            self.start_progress = self.progress;
+            self.target_progress = 0.0;
+            self.started_at = now;
+        }
+    }
+
+    /// Advances the ease-out cubic animation to `now`. Returns `true` if still animating.
+    pub(super) fn advance(&mut self, now: Instant) -> bool {
+        if self.is_settled() {
+            self.progress = self.target_progress;
+            return false;
+        }
+        let base_dur = if self.target_progress > self.start_progress {
+            MERGE_OPEN_DURATION
+        } else {
+            MERGE_CLOSE_DURATION
+        };
+        let delta = (self.target_progress - self.start_progress).abs().max(1e-4);
+        let seg_secs = base_dur.as_secs_f32() * delta;
+        let elapsed = now.saturating_duration_since(self.started_at).as_secs_f32();
+        let frac = (elapsed / seg_secs.max(1e-4)).clamp(0.0, 1.0);
+        let e = eased(frac);
+        self.progress = self.start_progress + (self.target_progress - self.start_progress) * e;
+        if frac >= 1.0 {
+            self.progress = self.target_progress;
+            false
+        } else {
+            true
+        }
+    }
+}
+
 /// Sizes of the controls (window units): smaller in the title bar.
 pub(super) struct Metrics {
     pub(super) font: i32,
@@ -689,13 +798,18 @@ pub(super) struct State {
     pub(super) tab_slots: Vec<(usize, crate::tabs::SessionId, RECT)>,
     pub(super) tab_viewport: TabViewport,
     pub(super) moving_single: bool,
+    pub(super) in_nc_move: bool,
+    pub(super) moving_merge_target: Option<(HWND, Option<usize>)>,
     pub(super) tab_drag: Option<TabDragState>,
     /// Temporary insertion marker received from another window's tab drag.
     pub(super) merge_preview: Option<usize>,
-    /// Owned floating windows: `pop_hwnd` (menus/cards), `tip_hwnd` (tooltip), `tab_hwnd` (collapsed grabber).
+    /// Animated gap + ghost tab pill state for cross-window merge preview.
+    pub(super) merge_anim: Option<MergePreviewAnim>,
+    /// Owned floating windows: `pop_hwnd` (menus/cards), `tip_hwnd` (tooltip), `tab_hwnd` (collapsed grabber), `proxy_hwnd` (topmost tab-bar overlay during merge preview).
     pub(super) pop_hwnd: HWND,
     pub(super) tip_hwnd: HWND,
     pub(super) tab_hwnd: HWND,
+    pub(super) proxy_hwnd: HWND,
     /// Whether D3D11 draws the Liquid Glass backdrop for each floating window.
     pub(super) bar_gpu_glass: bool,
     pub(super) pop_gpu_glass: bool,

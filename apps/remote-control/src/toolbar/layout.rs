@@ -508,10 +508,77 @@ fn window_caption(hwnd: HWND) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
-fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
+pub(super) fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
     let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
     let screens: i32 = tab.screens.iter().map(|s| c.text_width(&s.label, f) + px(16)).sum();
     px(40) + name + screens
+}
+
+pub(super) fn ghost_group_width(
+    c: &Canvas,
+    px: &dyn Fn(i32) -> i32,
+    f: HFONT,
+    title: &str,
+    screen_labels: &[String],
+) -> i32 {
+    let display = if title.is_empty() { tr("远程设备", "Remote") } else { title };
+    let name = c.text_width(display, f).clamp(px(40), px(144));
+    let screens: i32 = screen_labels.iter().map(|s| c.text_width(s, f) + px(16)).sum();
+    px(40) + name + screens
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MergeGhostLayout {
+    pub(super) insert_idx: usize,
+    pub(super) shift_px: i32,
+    pub(super) ghost_rect: RECT,
+    pub(super) alpha: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_merge_ghost_layout(
+    slots: &[(usize, crate::tabs::SessionId, RECT)],
+    end_x: i32,
+    top: i32,
+    bottom: i32,
+    gap: i32,
+    right_limit: i32,
+    insert_idx: usize,
+    ghost_full_w: i32,
+    eased_progress: f32,
+) -> MergeGhostLayout {
+    let progress = eased_progress.clamp(0.0, 1.0);
+    let anchor_x = slots.iter().find(|(i, _, _)| *i == insert_idx).map_or(end_x, |(_, _, r)| r.left);
+    let full_w = ghost_full_w.min((right_limit - anchor_x).max(0));
+    let shift_px = ((full_w + gap) as f32 * progress).round() as i32;
+    let vis_w = (full_w as f32 * progress).round() as i32;
+    MergeGhostLayout {
+        insert_idx,
+        shift_px,
+        ghost_rect: rect(anchor_x, top, anchor_x + vis_w, bottom),
+        alpha: progress,
+    }
+}
+
+fn draw_ghost_pill(c: &Canvas, p: &Paint, ghost: &MergeGhostLayout, title: &str, light: bool) {
+    let px = p.px;
+    let r = ghost.ghost_rect;
+    if r.right - r.left < px(8) || ghost.alpha <= 0.02 {
+        return;
+    }
+    let pill_r = (r.right - r.left).min(r.bottom - r.top) / 2;
+    let (fill, border) = if light {
+        ((rgb(0x000000), 0.055 * ghost.alpha), (rgb(0x000000), 0.16 * ghost.alpha, 1))
+    } else {
+        ((rgb(0xffffff), 0.065 * ghost.alpha), (rgb(0xffffff), 0.17 * ghost.alpha, 1))
+    };
+    c.round_alpha(&r, pill_r, Some(fill), Some(border));
+    let title_l = r.left + px(10);
+    let title_r = r.right - px(10);
+    if title_r - title_l >= px(12) {
+        let label = if title.is_empty() { tr("远程设备", "Remote") } else { title };
+        c.text_alpha(&rect(title_l, r.top, title_r, r.bottom), label, p.font, rgb(p.pal.text2), 0.80 * ghost.alpha, false);
+    }
 }
 
 fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) -> i32 {
@@ -522,14 +589,14 @@ fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) 
 // device owns close/drag actions. Screens are targets inside the group.
 fn draw_groups(
     c: &Canvas, p: &Paint, strip: &TabStrip, right: i32, h: i32,
-    viewport: &mut TabViewport, drag: Option<&TabDragState>, merge_preview: Option<usize>,
+    viewport: &mut TabViewport, drag: Option<&TabDragState>, merge_anim: Option<&MergePreviewAnim>,
 ) -> TabRow {
     let px = p.px;
     let pal = p.pal;
     let gap = px(4);
-    let mut x = px(6);
+    let x0 = px(6);
     let mut row = TabRow::default();
-    let space = right - x;
+    let space = right - x0;
     if space < px(64) || strip.tabs.is_empty() { return row; }
     let hosted = strip.active.0 != 0;
     // Budget for numbered screens before resorting to a device viewport.
@@ -565,9 +632,37 @@ fn draw_groups(
     let light = theme::viewer_light();
     let hover = p.hover.filter(|_| p.live && !drag.is_some_and(|d| d.active && d.display_id.is_some()));
     let sw = (p.pf)(1.15);
-    for (offset, (tab, width)) in tabs.iter().zip(widths).enumerate() {
-        let group = rect(x, top, x + width, bottom);
-        if hosted { row.slots.push((start + offset, tab.id, group)); }
+
+    // Record unshifted base slot rects first so drop_index_in_ui never oscillates.
+    let mut base_positions = Vec::with_capacity(tabs.len());
+    let mut bx = x0;
+    for (offset, (tab, &width)) in tabs.iter().zip(&widths).enumerate() {
+        let base_group = rect(bx, top, bx + width, bottom);
+        if hosted { row.slots.push((start + offset, tab.id, base_group)); }
+        base_positions.push((bx, width));
+        bx += width + gap;
+    }
+
+    let ghost = merge_anim
+        .filter(|anim| anim.progress > 0.001)
+        .and_then(|anim| {
+            let anchor_x = row.slots.iter().find(|(i, _, _)| *i == anim.insert_idx).map_or(bx, |(_, _, r)| r.left);
+            if right - anchor_x < px(8) {
+                return None;
+            }
+            let full_w = ghost_group_width(c, px, p.font, &anim.title, &anim.screen_labels);
+            Some(compute_merge_ghost_layout(
+                &row.slots, bx, top, bottom, gap, right, anim.insert_idx, full_w, anim.progress,
+            ))
+        });
+
+    for (offset, (tab, &(base_x, width))) in tabs.iter().zip(&base_positions).enumerate() {
+        let shift = ghost.as_ref().map_or(0, |g| if start + offset >= g.insert_idx { g.shift_px } else { 0 });
+        let tx = base_x + shift;
+        if tx + px(24) > right {
+            continue;
+        }
+        let group = rect(tx, top, (tx + width).min(right), bottom);
         let active = tab.id == strip.active;
         let close = Hot::TabClose(tab.id);
         let hot = hover == Some(Hot::Tab(tab.id)) || hover == Some(close)
@@ -623,7 +718,7 @@ fn draw_groups(
             row.hits.push((close, cr));
         }
 
-        let text_l = x + px(10);
+        let text_l = tx + px(10);
         let end = if hosted { cr.left - px(3) } else { group.right - px(4) };
         let room = end - text_l;
         let screens = &tab.screens;
@@ -675,18 +770,23 @@ fn draw_groups(
             sx += w;
         }
         if hosted { row.hits.push((Hot::Tab(tab.id), group)); }
-        x = group.right + gap;
     }
-    let insertion_index = drag
-        .filter(|d| d.active && d.display_id.is_none() && !d.detached_zone)
-        .map(|d| d.drop_index)
-        .or(merge_preview);
-    if let Some(index) = insertion_index {
+    let x = bx + ghost.as_ref().map_or(0, |g| g.shift_px);
+    if let (Some(g), Some(anim)) = (&ghost, merge_anim) {
+        draw_ghost_pill(c, p, g, &anim.title, light);
+    } else if let Some(index) = merge_anim
+        .filter(|anim| anim.progress > 0.001)
+        .map(|anim| anim.insert_idx)
+        .or_else(|| {
+            drag.filter(|d| d.active && d.display_id.is_none() && !d.detached_zone)
+                .map(|d| d.drop_index)
+        })
+    {
         let insertion = row.slots.iter().find(|(i, _, _)| *i == index).map_or(x, |(_, _, r)| r.left);
-        let bar_x = insertion - gap / 2;
+        let bar_x = (insertion - gap / 2).min(right - 1);
         c.fill(&rect(bar_x - 1, top, bar_x + 1, bottom), rgb(pal.primary));
     }
-    if add {
+    if add && x + px(26) <= right {
         let r = rect(x, top, x + px(26), bottom);
         if hover == Some(Hot::TabAdd) {
             let add_r = (r.right - r.left).min(r.bottom - r.top) / 2;
@@ -742,8 +842,8 @@ pub(super) fn draw_tabbed_caption(
     let cw = px(CAP_W);
     let f = c.font(px(IN_CAPTION.font), false);
     let active = unsafe { GetForegroundWindow() } == hwnd;
-    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, drag, merge_preview) = with(|s| {
-        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.files_menu, s.monitor_menu, s.more_menu, s.tab_drag.clone(), s.merge_preview)
+    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, drag, merge_anim) = with(|s| {
+        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.files_menu, s.monitor_menu, s.more_menu, s.tab_drag.clone(), s.merge_anim.clone())
     }).unwrap_or((None, None, false, false, false, false, false, false, None, None));
     let paint = Paint { px, pf, font: f, hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, live: true, pal };
 
@@ -772,7 +872,7 @@ pub(super) fn draw_tabbed_caption(
     let tabs_right = (dx - gap).max((dx - px(5)).min(px(200)));
     let mut row = if let Some(strip) = strip {
         let mut viewport = with(|st| std::mem::take(&mut st.tab_viewport)).unwrap_or_default();
-        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref(), merge_preview);
+        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref(), merge_anim.as_ref());
         with(|st| {
             st.tab_viewport = viewport;
             st.screen_keys = std::mem::take(&mut row.keys);
@@ -1626,7 +1726,7 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
     }
     if look.full != st.full {
         if let Some(drag) = st.tab_drag.take() {
-            super::actions::clear_merge_preview(&drag);
+            super::actions::clear_merge_preview(&drag, true);
             *release_capture = Some(if st.full { toolbar() } else { st.owner });
         }
         st.full = look.full;
@@ -2204,25 +2304,33 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
         if crate::liquid_glass::clear_overlay(pic) {
             window::wake_present();
         }
-        if let Some((pop, tip, tab)) = with(|s| {
+        if let Some((pop, tip, tab, proxy)) = with(|s| {
             s.collapsed_drawn = false;
-            (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)
+            (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd, s.proxy_hwnd)
         }) {
-            for w in [hwnd, pop, tip, tab] {
+            for w in [hwnd, pop, tip, tab, proxy] {
                 show(w, false);
             }
         }
         return;
     }
     let mut release_capture = None;
+    let mut clear_proxy = None;
     let plan = with(|st| {
         let plan = plan_sync(st, &mut release_capture);
+        if st.full && st.merge_anim.take().is_some() {
+            clear_proxy = Some(st.proxy_hwnd);
+        }
         super::actions::sync_timers(hwnd, st);
         plan
     }).flatten();
     // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
     if release_capture.is_some_and(|target| unsafe { GetCapture() == target }) {
         unsafe { let _ = ReleaseCapture(); }
+    }
+    if let Some(proxy) = clear_proxy {
+        unsafe { let _ = KillTimer(Some(hwnd), TIMER_MERGE_ANIM); }
+        hide_caption_proxy(proxy);
     }
     let Some(plan) = plan else { return; };
     let px = gdi::scale(owner);
@@ -2416,7 +2524,7 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let h = px(BAR_H);
     let row = if let Some(strip) = strip {
         let right = lay.parts.first().map_or(0, |(_, r)| r.left) - px(6);
-        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref(), st.merge_preview)
+        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref(), st.merge_anim.as_ref())
     } else { TabRow::default() };
     st.bar_hits = row.hits;
     st.tab_slots = row.slots;
@@ -2560,6 +2668,45 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
         ((x + (y - x) * t).round() as u32) << s
     };
     ch(16) | ch(8) | ch(0)
+}
+
+/// Paints the topmost click-through tab-bar proxy overlay strictly over the
+/// target window's caption rect (`0..cap_h`) so merge feedback stays visible
+/// even when a dragged detached window occludes the target's title bar.
+pub(super) fn paint_caption_proxy(owner: HWND, proxy_hwnd: HWND) {
+    if proxy_hwnd.0.is_null()
+        || owner.0.is_null()
+        || window::fullscreen()
+        || window::boss_hidden()
+        || unsafe { IsIconic(owner).as_bool() }
+    {
+        show(proxy_hwnd, false);
+        return;
+    }
+    let (origin, client_w) = owner_top(owner);
+    let cap_h = gdi::scale(owner)(CAPTION);
+    if client_w <= 0 || cap_h <= 0 {
+        show(proxy_hwnd, false);
+        return;
+    }
+    let mut c = Canvas::offscreen(client_w, cap_h, rgb(pal_window().bar_bg));
+    let _ = draw_caption(owner, &mut c);
+    c.present_layered_with(proxy_hwnd, origin.x, origin.y, |_, _, color| (color, 1.0));
+    unsafe {
+        let _ = SetWindowPos(
+            proxy_hwnd,
+            Some(HWND_TOPMOST),
+            origin.x,
+            origin.y,
+            client_w,
+            cap_h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+pub(super) fn hide_caption_proxy(proxy_hwnd: HWND) {
+    show(proxy_hwnd, false);
 }
 
 /// The session window's client area: its top left on the screen, and width.

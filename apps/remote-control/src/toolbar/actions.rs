@@ -43,14 +43,98 @@ pub(crate) const WM_APP_TAB_PREVIEW: u32 = WM_APP + 65;
 
 /// Applies a transient insertion marker on the receiving window only. The
 /// marker is UI state and is never consulted by merge/reorder commit paths.
-pub(crate) fn set_tab_drop_preview(index: Option<usize>) {
-    let owner = with(|s| {
-        if s.merge_preview == index { return None; }
+pub(crate) fn set_tab_drop_preview(index: Option<usize>, snap_clear: bool) {
+    let now = Instant::now();
+    let bar_hwnd = toolbar();
+    let action = with(|s| {
+        let snap_clear = index.is_none() && snap_clear;
+        if s.merge_preview == index && !snap_clear {
+            return None;
+        }
         s.merge_preview = index;
-        Some(s.owner)
-    }).flatten();
-    if let Some(owner) = owner {
+        let mut need_timer = false;
+        let mut show_proxy = false;
+        match index {
+            Some(idx) => {
+                let meta = drag_preview_meta();
+                if let Some(anim) = s.merge_anim.as_mut() {
+                    anim.set_target(idx, meta.title, meta.screen_labels, now);
+                } else {
+                    s.merge_anim = Some(MergePreviewAnim::open(idx, meta.title, meta.screen_labels, now));
+                }
+                need_timer = s.merge_anim.as_ref().is_some_and(|a| !a.is_settled());
+                show_proxy = !s.full;
+            }
+            None => {
+                if snap_clear || s.merge_anim.is_none() {
+                    s.merge_anim = None;
+                    need_timer = false;
+                    show_proxy = false;
+                } else if let Some(anim) = s.merge_anim.as_mut() {
+                    anim.collapse(now);
+                    need_timer = !anim.is_settled();
+                    show_proxy = !s.full && anim.progress > 1e-4;
+                }
+            }
+        }
+        Some((s.owner, s.proxy_hwnd, s.full, need_timer, show_proxy))
+    })
+    .flatten();
+    let Some((owner, proxy_hwnd, full, need_timer, show_proxy)) = action else { return; };
+    if !bar_hwnd.is_invalid() {
+        unsafe {
+            if need_timer {
+                SetTimer(Some(bar_hwnd), TIMER_MERGE_ANIM, 16, None);
+            } else {
+                let _ = KillTimer(Some(bar_hwnd), TIMER_MERGE_ANIM);
+            }
+        }
+    }
+    if full {
+        hide_caption_proxy(proxy_hwnd);
+        if !bar_hwnd.is_invalid() {
+            sync_ui(bar_hwnd, SyncDirty::BAR_AND_TIP);
+        }
+    } else {
         invalidate_caption(owner);
+        if show_proxy {
+            paint_caption_proxy(owner, proxy_hwnd);
+        } else {
+            hide_caption_proxy(proxy_hwnd);
+        }
+    }
+}
+
+fn animate_merge_preview(bar_hwnd: HWND) {
+    let now = Instant::now();
+    let step = with(|s| {
+        let Some(anim) = s.merge_anim.as_mut() else {
+            return (s.owner, s.proxy_hwnd, s.full, false, false);
+        };
+        let running = anim.advance(now);
+        if !running && !anim.is_opening() && anim.progress <= 1e-4 {
+            s.merge_anim = None;
+            (s.owner, s.proxy_hwnd, s.full, false, false)
+        } else {
+            (s.owner, s.proxy_hwnd, s.full, running, !s.full)
+        }
+    });
+    let Some((owner, proxy_hwnd, full, running, show_proxy)) = step else { return; };
+    if !running {
+        unsafe {
+            let _ = KillTimer(Some(bar_hwnd), TIMER_MERGE_ANIM);
+        }
+    }
+    if full {
+        hide_caption_proxy(proxy_hwnd);
+        sync_ui(bar_hwnd, SyncDirty::BAR_AND_TIP);
+    } else {
+        invalidate_caption(owner);
+        if show_proxy {
+            paint_caption_proxy(owner, proxy_hwnd);
+        } else {
+            hide_caption_proxy(proxy_hwnd);
+        }
     }
 }
 
@@ -340,12 +424,14 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
         let pop_class = w!("remote-control-toolbar-pop");
         let tip_class = w!("remote-control-toolbar-tip");
         let tab_class = w!("remote-control-toolbar-tab");
+        let proxy_class = w!("remote-control-toolbar-proxy");
         let arrow = LoadCursorW(None, IDC_ARROW)?;
         for (cls, proc, cur) in [
             (bar_class, Some(wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), Some(arrow)),
             (pop_class, Some(pop_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), Some(arrow)),
             (tip_class, Some(tip_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), None),
             (tab_class, Some(tab_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), None),
+            (proxy_class, Some(tip_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), None),
         ] {
             let wc = WNDCLASSW {
                 lpfnWndProc: proc,
@@ -414,6 +500,20 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             Some(inst.into()),
             None,
         )?;
+        let proxy_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+            proxy_class,
+            &HSTRING::from(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )?;
 
         let now = Instant::now();
         native_ctx.toolbar.state.replace(Some(State {
@@ -466,12 +566,16 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             tab_slots: Vec::new(),
             tab_viewport: TabViewport::default(),
             moving_single: false,
+            in_nc_move: false,
+            moving_merge_target: None,
             tab_drag: None,
             merge_preview: None,
+            merge_anim: None,
             bar_hits: Vec::new(),
             pop_hwnd,
             tip_hwnd,
             tab_hwnd,
+            proxy_hwnd,
             bar_gpu_glass: false,
             pop_gpu_glass: false,
             tip_gpu_glass: false,
@@ -594,8 +698,24 @@ pub(super) fn drop_index_from_slots(
     slots: &[(usize, crate::tabs::SessionId, RECT)],
     client_x: i32,
 ) -> usize {
+    drop_index_from_slots_with_hysteresis(slots, client_x, None, 0)
+}
+
+pub(super) fn drop_index_from_slots_with_hysteresis(
+    slots: &[(usize, crate::tabs::SessionId, RECT)],
+    client_x: i32,
+    active_preview: Option<usize>,
+    hysteresis_px: i32,
+) -> usize {
+    let hyst = hysteresis_px.max(0);
     for &(idx, _, r) in slots {
-        if client_x < (r.left + r.right) / 2 {
+        let mid = (r.left + r.right) / 2;
+        let threshold = match active_preview {
+            Some(cur) if cur == idx => mid + hyst,
+            Some(cur) if cur == idx + 1 => mid - hyst,
+            _ => mid,
+        };
+        if client_x < threshold {
             return idx;
         }
     }
@@ -608,7 +728,8 @@ pub(crate) fn drop_index_in_ui(ui: &ToolbarUi, client_x: i32) -> Option<usize> {
     if st.tab_slots.is_empty() {
         return None;
     }
-    Some(drop_index_from_slots(&st.tab_slots, client_x))
+    let hyst = gdi::scale(st.owner)(MERGE_HYSTERESIS_DP);
+    Some(drop_index_from_slots_with_hysteresis(&st.tab_slots, client_x, st.merge_preview, hyst))
 }
 
 fn open_tab_context_menu(hwnd: HWND, session_id: crate::tabs::SessionId, client_pt: POINT) {
@@ -802,6 +923,18 @@ pub(super) fn pointer_outside_caption(p: POINT, bounds: RECT, caption_h: i32, pa
     !gdi::inside(&rect(-pad, -pad, bounds.right + pad, caption_h + pad), p.x, p.y)
 }
 
+fn publish_drag_preview_meta(session_id: crate::tabs::SessionId) {
+    let meta = window::current_tab_strip()
+        .and_then(|strip| {
+            strip.tabs.into_iter().find(|t| t.id == session_id).map(|t| DragPreviewMeta {
+                title: t.title,
+                screen_labels: t.screens.into_iter().map(|s| s.label).collect(),
+            })
+        })
+        .unwrap_or_default();
+    set_drag_preview_meta(meta);
+}
+
 fn update_merge_preview(session_id: crate::tabs::SessionId, screen: POINT) {
     let next = with(|s| {
         let drag = s.tab_drag.as_ref()?;
@@ -824,14 +957,47 @@ fn update_merge_preview(session_id: crate::tabs::SessionId, screen: POINT) {
         unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(0)); }
     }
     if let Some((hwnd, index)) = new {
+        publish_drag_preview_meta(session_id);
         let value = index.unwrap_or(usize::MAX - 1);
         unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(value), LPARAM(0)); }
     }
 }
 
-pub(super) fn clear_merge_preview(drag: &TabDragState) {
+pub(super) fn clear_merge_preview(drag: &TabDragState, snap: bool) {
     if let Some(hwnd) = drag.merge_target {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(isize::from(snap)));
+        }
+    }
+}
+
+fn update_single_move_preview(session_id: crate::tabs::SessionId, screen: POINT) {
+    let next = window::find_merge_target(session_id, screen).map(|(_, hwnd, idx)| (hwnd, idx));
+    let changed = with(|s| {
+        let old = s.moving_merge_target;
+        if old.as_ref().map(|(h, i)| (h.0, *i)) == next.as_ref().map(|(h, i)| (h.0, *i)) {
+            return None;
+        }
+        s.moving_merge_target = next;
+        Some((old.map(|(h, _)| h), next))
+    })
+    .flatten();
+    let Some((old, new)) = changed else { return; };
+    if let Some(hwnd) = old && old != new.map(|(h, _)| h) {
         unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(0)); }
+    }
+    if let Some((hwnd, index)) = new {
+        publish_drag_preview_meta(session_id);
+        let value = index.unwrap_or(usize::MAX - 1);
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(value), LPARAM(0)); }
+    }
+}
+
+fn clear_single_move_preview(snap: bool) {
+    if let Some((hwnd, _)) = with(|s| s.moving_merge_target.take()).flatten() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_TAB_PREVIEW, WPARAM(usize::MAX), LPARAM(isize::from(snap)));
+        }
     }
 }
 
@@ -929,7 +1095,11 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                 });
                 (s.take_click(k), drag)
                 }).unwrap_or_default();
-            if let Some((drag, _)) = &drag { clear_merge_preview(drag); }
+            let merge_commit = drag
+                .as_ref()
+                .filter(|(d, _)| d.active && d.display_id.is_none())
+                .and_then(|(d, _)| window::find_merge_target(d.session_id, sp));
+            if let Some((drag, _)) = &drag { clear_merge_preview(drag, merge_commit.is_some()); }
             // WM_CAPTURECHANGED is synchronous. Clear the press and release the borrow first.
             if drag.is_some() && unsafe { GetCapture() == hwnd } {
                 unsafe { let _ = ReleaseCapture(); }
@@ -948,7 +1118,7 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     if drag.detached_zone {
                         window::detach_tab_monitor(drag.session_id, &display_id, (sp.x, sp.y));
                     }
-                } else if let Some((target_win, _, drop_idx)) = window::find_merge_target(drag.session_id, sp) {
+                } else if let Some((target_win, _, drop_idx)) = merge_commit {
                     window::merge_tab(drag.session_id, target_win, drop_idx);
                 } else if drag.detached_zone {
                     window::detach_tab(
@@ -1007,10 +1177,13 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
             None
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if msg == WM_CANCELMODE {
+                clear_single_move_preview(true);
+            }
             let (target, full) = with(|s| {
                 if msg == WM_CANCELMODE { s.moving_single = false; }
                 let drag = s.tab_drag.take();
-                if let Some(drag) = &drag { clear_merge_preview(drag); }
+                if let Some(drag) = &drag { clear_merge_preview(drag, true); }
                 let had = drag.is_some();
                 if !had { return None; }
                 s.press_hot(None);
@@ -1076,11 +1249,19 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
             let mut start = RECT::default();
             let got_start = unsafe { GetWindowRect(hwnd, &mut start) }.is_ok();
-            with(|s| s.moving_single = false);
+            with(|s| {
+                s.moving_single = false;
+                s.in_nc_move = true;
+            });
             let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-            let moved = with(|s| std::mem::take(&mut s.moving_single)).unwrap_or(false);
+            let moved = with(|s| {
+                s.in_nc_move = false;
+                std::mem::take(&mut s.moving_single)
+            })
+            .unwrap_or(false);
             let mut end = RECT::default();
             let mut pt = POINT::default();
+            let mut merged = false;
             if moved && got_start && unsafe {
                 GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0 && GetAsyncKeyState(i32::from(VK_ESCAPE.0)) >= 0
                     && GetWindowRect(hwnd, &mut end).is_ok() && GetCursorPos(&mut pt).is_ok()
@@ -1090,16 +1271,34 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 } else if let Some((session, 1)) = window::current_tab_group()
                     && let Some((target, _, index)) = window::find_merge_target(session, pt)
                 {
+                    clear_single_move_preview(true);
                     window::merge_tab(session, target, index);
+                    merged = true;
                 }
+            }
+            if !merged {
+                clear_single_move_preview(false);
             }
             Some(result)
         }
         WM_MOVING => {
             let child = window::detached();
             if child { window::cancel_child_dock(); }
-            let single = child || matches!(window::current_tab_group(), Some((_, 1)));
-            with(|s| s.moving_single = single);
+            let single_session = (!child)
+                .then(|| window::current_tab_group().and_then(|(s, count)| (count == 1).then_some(s)))
+                .flatten();
+            let single = child || single_session.is_some();
+            let in_nc_move = with(|s| {
+                s.moving_single = single;
+                s.in_nc_move
+            })
+            .unwrap_or(false);
+            if in_nc_move && let Some(session_id) = single_session {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    update_single_move_preview(session_id, pt);
+                }
+            }
             None
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
@@ -1693,6 +1892,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 match wp.0 {
                     TIMER_ANIMATE => animate(hwnd),
                     TIMER_POP_ANIM => animate_pop(hwnd),
+                    TIMER_MERGE_ANIM => animate_merge_preview(hwnd),
                     TIMER_TIP | TIMER_AUTOHIDE | TIMER_FILES_AUTOCLOSE => timer_fired(hwnd, wp.0),
                     _ => {}
                 }
@@ -1799,19 +1999,27 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), TIMER_MERGE_ANIM);
                 let pic = window::picture();
                 if crate::liquid_glass::clear_overlay(pic) {
                     window::wake_present();
                 }
-                with(|s| { s.measure_dc = None; });
+                if let Some(proxy) = with(|s| {
+                    s.measure_dc = None;
+                    s.merge_anim = None;
+                    s.proxy_hwnd
+                }) {
+                    hide_caption_proxy(proxy);
+                }
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                clear_single_move_preview(true);
                 if let Some(drag) = with(|s| s.tab_drag.take()).flatten() {
-                    clear_merge_preview(&drag);
+                    clear_merge_preview(&drag, true);
                 }
-                if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
-                    for h in [pop, tip, tab] {
+                if let Some((pop, tip, tab, proxy)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd, s.proxy_hwnd)) {
+                    for h in [pop, tip, tab, proxy] {
                         if !h.0.is_null() {
                             let _ = DestroyWindow(h);
                         }

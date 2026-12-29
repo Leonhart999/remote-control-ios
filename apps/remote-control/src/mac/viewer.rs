@@ -813,24 +813,21 @@ fn input_active() -> bool {
 fn cycle_native_tab(action: Shortcut) {
     let Some(win) = with_ui(|ui| ui.as_ref().map(|ui| ui.window.clone())) else { return };
     let Some(group) = win.tabGroup() else { return };
-    let windows = TABS.with_borrow(|tabs| {
-        tabs.iter().filter_map(|tab| {
-            let candidate = tab.context.ui.borrow().as_ref().map(|ui| ui.window.clone())?;
-            let candidate_group = candidate.tabGroup()?;
-            std::ptr::eq(&*candidate_group, &*group).then_some(candidate)
-        }).collect::<Vec<_>>()
-    });
-    if windows.len() < 2 { return; }
+    let windows = group.windows();
+    let count = windows.count();
+    if count < 2 { return; }
     let selected = group.selectedWindow().unwrap_or_else(|| win.clone());
-    let Some(index) = windows.iter().position(|candidate| std::ptr::eq(&**candidate, &*selected)) else { return };
+    let Some(index) = windows.iter().position(|candidate| std::ptr::eq(&*candidate, &*selected)) else { return };
     let next = if action == Shortcut::PrevTab {
-        (index + windows.len() - 1) % windows.len()
+        (index + count - 1) % count
     } else {
-        (index + 1) % windows.len()
+        (index + 1) % count
     };
+    let target = windows.objectAtIndex(next);
     release_all();
     leave_game_mouse(false);
-    group.setSelectedWindow(Some(&windows[next]));
+    group.setSelectedWindow(Some(&target));
+    show_viewer_window(&target);
 }
 
 fn run_shortcut(action: Shortcut) {

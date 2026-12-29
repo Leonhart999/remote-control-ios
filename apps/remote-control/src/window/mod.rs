@@ -28,7 +28,7 @@ use windows::{
         Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::GetDpiForSystem,
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem},
             Input::KeyboardAndMouse::{GetFocus, SetCapture, SetFocus},
             WindowsAndMessaging::*,
         },
@@ -246,6 +246,7 @@ pub(crate) struct WindowUi {
     pending_reveal: Cell<Option<(bool, bool)>>,
     pinned: Cell<bool>,
     pub(crate) start_fullscreen_after_boss: Cell<bool>,
+    pub(crate) suppress_initial_dpi_resize: Cell<bool>,
 }
 
 impl WindowUi {
@@ -255,6 +256,7 @@ impl WindowUi {
             pending_reveal: Cell::new(None),
             pinned: Cell::new(false),
             start_fullscreen_after_boss: Cell::new(false),
+            suppress_initial_dpi_resize: Cell::new(false),
         }
     }
 }
@@ -569,11 +571,15 @@ fn open_existing_session_window(
         };
         RegisterClassW(&wc);
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        let dpi = match pos {
+            Some(rc) => placement::dpi_for_rect(rc),
+            None => match GetDpiForSystem() { 0 => 96, d => d },
+        };
         let (w, h) = (client.0 as i32, client.1 as i32);
         let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-        AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE::default())?;
+        AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), dpi)?;
         // The title bar is client area: no frame above it, only below.
-        let caption = crate::gdi::scale_dpi(GetDpiForSystem())(crate::toolbar::CAPTION);
+        let caption = crate::gdi::scale_dpi(dpi)(crate::toolbar::CAPTION);
         let default_w = r.right - r.left;
         let default_h = caption + h + (r.bottom - h);
         let (mut win_x, mut win_y, mut win_w, mut win_h, mut start_maximized, mut start_fullscreen) =
@@ -586,6 +592,16 @@ fn open_existing_session_window(
             start_maximized = false;
             start_fullscreen = false;
         }
+        struct SuppressDpiResize<'a>(&'a Cell<bool>);
+        impl Drop for SuppressDpiResize<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let dpi_guard = (win_x != windows::Win32::UI::WindowsAndMessaging::CW_USEDEFAULT).then(|| {
+            native_ctx.local.suppress_initial_dpi_resize.set(true);
+            SuppressDpiResize(&native_ctx.local.suppress_initial_dpi_resize)
+        });
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_ptr,
@@ -635,6 +651,7 @@ fn open_existing_session_window(
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        drop(dpi_guard);
         crate::toolbar::try_create(hwnd)?;
         crate::toolbar::refresh();
         place_picture(hwnd);

@@ -715,11 +715,16 @@ pub(super) fn detach_tab_on_ui(id: SessionId, pos: Option<(POINT, POINT, u32)>) 
     });
 
     let detach_rect = pos.and_then(|(cursor, grab, dpi)| {
-        placement::detach_window_rect(src_hwnd, cursor, grab, dpi)
+        placement::detach_window_rect(src_hwnd, cursor, grab, dpi, old_fullscreen)
     });
+    let fallback_client = if detach_rect.is_some() {
+        (960, 540)
+    } else {
+        placement::scaled_fallback_client((960, 540))
+    };
     let title = session.state.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
     let opened = with_ui_and_session(new_ui.clone(), session.clone(), || {
-        super::open_existing_session_window(&title, (960, 540), true, detach_rect)
+        super::open_existing_session_window(&title, fallback_client, true, detach_rect)
     }).and_then(|pic| {
         // Before the first renderer request, let that request supply its actual hint and cache.
         let render = src_rh.as_ref().map(|_| crate::view::decode::RenderHost::start_for_picture(pic, hint, cache)).transpose()?;

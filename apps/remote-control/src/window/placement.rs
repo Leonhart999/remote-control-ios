@@ -5,7 +5,7 @@ use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow},
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::*,
     },
@@ -180,40 +180,113 @@ fn rect_at_drop(point: POINT, size: (i32, i32), dpi: u32, work: RECT) -> RECT {
     clamp_rect_to_work_area(crate::gdi::rect(right - size.0, bottom - size.1, right, bottom), work)
 }
 
+fn scale_by_dpi(value: i32, src_dpi: u32, dst_dpi: u32) -> i32 {
+    let src = if src_dpi > 0 { src_dpi } else { 96 } as i64;
+    let dst = if dst_dpi > 0 { dst_dpi } else { src as u32 } as i64;
+    let num = value as i64 * dst;
+    let half = src / 2;
+    let rounded = if num >= 0 { num + half } else { num - half };
+    (rounded / src) as i32
+}
+
+fn compute_detach_rect(
+    normal_size: (i32, i32),
+    cursor: POINT,
+    grab_offset: POINT,
+    size_dpi: u32,
+    grab_dpi: u32,
+    target_dpi: (u32, u32),
+    work: RECT,
+) -> RECT {
+    let size_src = if size_dpi > 0 { size_dpi } else { 96 };
+    let grab_src = if grab_dpi > 0 { grab_dpi } else { 96 };
+    let (target_dx, target_dy) = if target_dpi.0 > 0 && target_dpi.1 > 0 {
+        target_dpi
+    } else {
+        (grab_src, grab_src)
+    };
+    let width = scale_by_dpi(normal_size.0, size_src, target_dx);
+    let height = scale_by_dpi(normal_size.1, size_src, target_dy);
+    let scaled_grab_x = scale_by_dpi(grab_offset.x, grab_src, target_dx);
+    let scaled_grab_y = scale_by_dpi(grab_offset.y, grab_src, target_dy);
+    let left = cursor.x.saturating_sub(scaled_grab_x);
+    let top = cursor.y.saturating_sub(scaled_grab_y);
+    clamp_rect_to_work_area(
+        crate::gdi::rect(left, top, left.saturating_add(width), top.saturating_add(height)),
+        work,
+    )
+}
+
+pub(super) fn dpi_for_rect(rc: RECT) -> u32 {
+    unsafe {
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            return dx;
+        }
+        match GetDpiForSystem() {
+            0 => 96,
+            dpi => dpi,
+        }
+    }
+}
+
+pub(super) fn scaled_fallback_client(logical: (u32, u32)) -> (u32, u32) {
+    let dpi = unsafe {
+        match GetDpiForSystem() {
+            0 => 96,
+            d => d,
+        }
+    };
+    (
+        scale_by_dpi(logical.0 as i32, 96, dpi).max(1) as u32,
+        scale_by_dpi(logical.1 as i32, 96, dpi).max(1) as u32,
+    )
+}
+
 /// Computes the initial outer rect for a newly detached window on the monitor
-/// under `cursor`, preserving the source window's logical outer size and grab
+/// under `cursor`, preserving the source window's restored outer size and grab
 /// offset across DPI boundaries.
 pub(crate) fn detach_window_rect(
     source: HWND,
     cursor: POINT,
     grab_offset: POINT,
     source_dpi: u32,
+    old_fullscreen: Option<WINDOWPLACEMENT>,
 ) -> Option<RECT> {
+    let valid_size = |rc: RECT| {
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        (w > 0 && h > 0).then_some((w, h))
+    };
     unsafe {
-        let mut source_rect = RECT::default();
-        GetWindowRect(source, &mut source_rect).ok()?;
-        let src_dpi = source_dpi.max(1);
+        let win_dpi = GetDpiForWindow(source);
+        let grab_dpi = if win_dpi > 0 { win_dpi } else { source_dpi };
+        let (normal_size, size_dpi) = old_fullscreen
+            .and_then(|wp| valid_size(wp.rcNormalPosition).map(|sz| (sz, dpi_for_rect(wp.rcNormalPosition))))
+            .or_else(|| {
+                let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                GetWindowPlacement(source, &mut wp)
+                    .ok()
+                    .and_then(|()| valid_size(wp.rcNormalPosition).map(|sz| (sz, dpi_for_rect(wp.rcNormalPosition))))
+            })
+            .or_else(|| {
+                let mut rc = RECT::default();
+                GetWindowRect(source, &mut rc).ok().and_then(|()| valid_size(rc).map(|sz| (sz, grab_dpi)))
+            })?;
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() { return None; }
-        let (mut target_dx, mut target_dy) = (src_dpi, src_dpi);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut target_dx, &mut target_dy);
-        let scale = |v: i32, dst_dpi: u32| -> i32 {
-            let num = v as i64 * dst_dpi as i64;
-            let half = src_dpi as i64 / 2;
-            let rounded = if num >= 0 { num + half } else { num - half };
-            (rounded / src_dpi as i64) as i32
+        let (mut raw_dx, mut raw_dy) = (0u32, 0u32);
+        let target_dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut raw_dx, &mut raw_dy).is_ok()
+            && raw_dx > 0
+            && raw_dy > 0
+        {
+            (raw_dx, raw_dy)
+        } else {
+            (0, 0)
         };
-        let width = scale(source_rect.right - source_rect.left, target_dx);
-        let height = scale(source_rect.bottom - source_rect.top, target_dy);
-        let scaled_grab_x = scale(grab_offset.x, target_dx);
-        let scaled_grab_y = scale(grab_offset.y, target_dy);
-        let left = cursor.x.saturating_sub(scaled_grab_x);
-        let top = cursor.y.saturating_sub(scaled_grab_y);
-        Some(clamp_rect_to_work_area(
-            crate::gdi::rect(left, top, left.saturating_add(width), top.saturating_add(height)),
-            info.rcWork,
-        ))
+        Some(compute_detach_rect(normal_size, cursor, grab_offset, size_dpi, grab_dpi, target_dpi, info.rcWork))
     }
 }
 
@@ -226,9 +299,26 @@ fn display_drop_rect(pref: Option<WindowPref>, default_size: (i32, i32)) -> Opti
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
             return None;
         }
-        let (mut dx, mut dy) = (96, 96);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let size = pref.map_or(default_size, |p| (p.right - p.left, p.bottom - p.top));
+        let sys_dpi = match GetDpiForSystem() {
+            0 => 96,
+            dpi => dpi,
+        };
+        let (mut raw_dx, mut raw_dy) = (0u32, 0u32);
+        let (dx, dy) = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut raw_dx, &mut raw_dy).is_ok()
+            && raw_dx > 0
+            && raw_dy > 0
+        {
+            (raw_dx, raw_dy)
+        } else {
+            (sys_dpi, sys_dpi)
+        };
+        let size = pref.map_or_else(
+            || (scale_by_dpi(default_size.0, sys_dpi, dx), scale_by_dpi(default_size.1, sys_dpi, dy)),
+            |p| {
+                let pref_dpi = dpi_for_rect(RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom });
+                (scale_by_dpi(p.right - p.left, pref_dpi, dx), scale_by_dpi(p.bottom - p.top, pref_dpi, dy))
+            },
+        );
         Some(rect_at_drop(point, size, dx, mi.rcWork))
     }
 }
@@ -503,9 +593,42 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::{
-        WindowPref, clamp_rect_to_work_area, load_window_pref_from, parse_window_pref_line, save_window_pref_to,
+        WindowPref, clamp_rect_to_work_area, compute_detach_rect, load_window_pref_from, parse_window_pref_line,
+        save_window_pref_to,
     };
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{POINT, RECT};
+
+    #[test]
+    fn detach_rect_preserves_size_scales_dpi_falls_back_from_zero_and_clamps() {
+        let work = RECT { left: 0, top: 0, right: 3840, bottom: 2100 };
+
+        // Same DPI preserves normal outer size and grab offset.
+        let same = compute_detach_rect((1000, 600), POINT { x: 500, y: 200 }, POINT { x: 100, y: 20 }, 96, 96, (96, 96), work);
+        assert_eq!(same, RECT { left: 400, top: 180, right: 1400, bottom: 780 });
+
+        // Cross-DPI upscale (96 -> 192) doubles size and grab offset.
+        let up = compute_detach_rect((1000, 600), POINT { x: 800, y: 300 }, POINT { x: 100, y: 20 }, 96, 96, (192, 192), work);
+        assert_eq!(up, RECT { left: 600, top: 260, right: 2600, bottom: 1460 });
+
+        // Separate size_dpi (96) and grab_dpi (192) when fullscreen/maximized moved monitors.
+        let split = compute_detach_rect((1000, 600), POINT { x: 800, y: 300 }, POINT { x: 200, y: 40 }, 96, 192, (192, 192), work);
+        assert_eq!(split, up);
+
+        // Cross-DPI downscale (144 -> 96) scales by 2/3.
+        let down = compute_detach_rect((1500, 900), POINT { x: 600, y: 300 }, POINT { x: 150, y: 30 }, 144, 144, (96, 96), work);
+        assert_eq!(down, RECT { left: 500, top: 280, right: 1500, bottom: 880 });
+
+        // Zero source DPI falls back to 96; zero target DPI keeps grab DPI.
+        let zero_src = compute_detach_rect((1000, 600), POINT { x: 800, y: 300 }, POINT { x: 100, y: 20 }, 0, 0, (192, 192), work);
+        assert_eq!(zero_src, up);
+        let zero_dst = compute_detach_rect((1000, 600), POINT { x: 500, y: 200 }, POINT { x: 100, y: 20 }, 144, 144, (0, 0), work);
+        assert_eq!(zero_dst, same);
+
+        // Work-area clamping keeps detached window inside target monitor work area.
+        let small_work = RECT { left: 1920, top: 0, right: 3200, bottom: 720 };
+        let clamped = compute_detach_rect((1600, 900), POINT { x: 3150, y: 700 }, POINT { x: 100, y: 20 }, 96, 96, (96, 96), small_work);
+        assert_eq!(clamped, small_work);
+    }
 
     #[test]
     fn pin_toggles_a_viewers_native_z_order_without_activating_it() {
