@@ -222,13 +222,14 @@ jobs:
   windows-test:
     needs: [plan]
     if: needs.plan.outputs.build_windows == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(needs.plan.outputs.windows_runner) }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.windows_self_hosted != 'true'
         with:
           key: windows-test
 
