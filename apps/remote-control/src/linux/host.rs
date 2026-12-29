@@ -1,8 +1,9 @@
 //! An authenticated incoming desktop session. Only an interactive user can
 //! grant it; a paired device is necessary but never sufficient.
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
@@ -10,7 +11,7 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use iroh::{EndpointId, endpoint::{Connection, RecvStream, SendStream}};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc::{self, error::TryRecvError}, watch};
 
 use crate::{
     i18n::tr,
@@ -174,6 +175,209 @@ pub enum Input {
     Event(Msg),
     #[cfg_attr(not(test), allow(dead_code))]
     Pause(tokio::sync::oneshot::Sender<()>),
+}
+
+struct Queued {
+    generation: u64,
+    item: Input,
+}
+
+impl Queued {
+    fn merge(&mut self, next: &Self) -> bool {
+        if self.generation != next.generation { return false; }
+        let (Input::Event(msg), Input::Event(next)) = (&mut self.item, &next.item) else {
+            return false;
+        };
+        match (msg, next) {
+            (Msg::MouseMove { x, y }, Msg::MouseMove { x: nx, y: ny }) => {
+                (*x, *y) = (*nx, *ny);
+                true
+            }
+            (Msg::MouseDelta { dx, dy }, Msg::MouseDelta { dx: nx, dy: ny }) => {
+                let (Some(x), Some(y)) = (dx.checked_add(*nx), dy.checked_add(*ny)) else { return false };
+                (*dx, *dy) = (x, y);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+struct QueueState {
+    items: VecDeque<Queued>,
+    cap: usize,
+    attempt: u64,
+    attempt_closed: bool,
+    session_closed: bool,
+}
+
+impl QueueState {
+    fn closed(&self) -> bool { self.session_closed || self.attempt_closed }
+    fn waiting(&self) -> bool { self.items.is_empty() && !self.closed() }
+}
+
+struct InputQueue {
+    state: Mutex<QueueState>,
+    readable: Notify,
+    writable: Notify,
+    wake: Condvar,
+}
+
+impl InputQueue {
+    fn push(&self, state: &mut QueueState, item: Queued) {
+        state.items.push_back(item);
+        self.readable.notify_one();
+        self.wake.notify_one();
+    }
+
+    fn pop(&self, state: &mut QueueState) -> Result<Input, TryRecvError> {
+        let Some(queued) = state.items.pop_front() else {
+            return Err(if state.closed() { TryRecvError::Disconnected } else { TryRecvError::Empty });
+        };
+        self.writable.notify_one();
+        Ok(queued.item)
+    }
+
+    fn close(&self, session: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.session_closed |= session;
+        state.attempt_closed = true;
+        self.readable.notify_waiters();
+        self.writable.notify_waiters();
+        self.wake.notify_all();
+    }
+}
+
+pub(crate) struct InputSender(Arc<InputQueue>);
+#[derive(Clone)]
+pub(crate) struct InputReceiver(Arc<InputQueue>);
+
+pub(crate) fn input_channel(cap: usize) -> (InputSender, InputReceiver) {
+    let inner = Arc::new(InputQueue {
+        state: Mutex::new(QueueState {
+            items: VecDeque::with_capacity(cap), cap, attempt: 0, attempt_closed: false, session_closed: false,
+        }),
+        readable: Notify::new(), writable: Notify::new(), wake: Condvar::new(),
+    });
+    (InputSender(inner.clone()), InputReceiver(inner))
+}
+
+impl Drop for InputSender {
+    fn drop(&mut self) { self.0.close(true); }
+}
+
+impl InputSender {
+    pub(crate) async fn send_event(&self, generation: u64, msg: Msg, permitted: impl FnMut(u64) -> bool) -> Result<()> {
+        self.enqueue(Queued { generation, item: Input::Event(msg) }, permitted).await
+    }
+
+    async fn enqueue(&self, item: Queued, mut permitted: impl FnMut(u64) -> bool) -> Result<()> {
+        let mut waiting_on = None;
+        loop {
+            let notified = self.0.writable.notified();
+            tokio::pin!(notified);
+            {
+                let mut state = self.0.state.lock().unwrap();
+                ensure!(!state.session_closed, "input session closed");
+                // A writer may not run between close and reopen. Never inject that old press in the new attempt.
+                if state.attempt_closed || waiting_on.is_some_and(|attempt| attempt != state.attempt) {
+                    return Ok(());
+                }
+                if matches!(item.item, Input::Event(_)) && !permitted(item.generation) { return Ok(()); }
+                if state.items.back_mut().is_some_and(|tail| tail.merge(&item)) { return Ok(()); }
+                if state.items.len() < state.cap {
+                    self.0.push(&mut state, item);
+                    return Ok(());
+                }
+                waiting_on = Some(state.attempt);
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn push_release_all(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.session_closed { return; }
+        let before = state.items.len();
+        while matches!(state.items.back(), Some(Queued { item: Input::Event(Msg::MouseMove { .. } | Msg::MouseDelta { .. }), .. })) {
+            state.items.pop_back();
+        }
+        if !matches!(state.items.back(), Some(Queued { item: Input::Event(Msg::ReleaseAll), .. })) {
+            self.0.push(&mut state, Queued { generation: u64::MAX, item: Input::Event(Msg::ReleaseAll) });
+        }
+        if state.items.len() < before && state.items.len() < state.cap { self.0.writable.notify_waiters(); }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_pause(&self, ack: tokio::sync::oneshot::Sender<()>) -> Result<()> {
+        self.enqueue(Queued { generation: u64::MAX, item: Input::Pause(ack) }, |_| true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_send_pause(&self, ack: tokio::sync::oneshot::Sender<()>) -> Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        ensure!(!state.closed() && state.items.len() < state.cap, "input unavailable");
+        self.0.push(&mut state, Queued { generation: u64::MAX, item: Input::Pause(ack) });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool { self.0.state.lock().unwrap().closed() }
+}
+
+impl InputReceiver {
+    pub(crate) fn reopen_attempt(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.items.clear();
+        state.attempt += 1;
+        state.attempt_closed = false;
+        self.0.writable.notify_waiters();
+    }
+
+    pub(crate) fn close_attempt(&self) { self.0.close(false); }
+    pub(crate) fn close_session(&self) { self.0.close(true); }
+    pub(crate) fn is_closed(&self) -> bool { self.0.state.lock().unwrap().closed() }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool { self.0.state.lock().unwrap().items.is_empty() }
+
+    pub(crate) fn try_recv(&self) -> Result<Input, TryRecvError> {
+        self.0.pop(&mut self.0.state.lock().unwrap())
+    }
+
+    #[cfg_attr(not(any(test, feature = "wayland-host")), allow(dead_code))]
+    pub(crate) async fn recv(&self) -> Option<Input> {
+        loop {
+            let notified = self.0.readable.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_recv() {
+                Ok(item) => return Some(item),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => notified.await,
+            }
+        }
+    }
+
+    pub(crate) fn recv_blocking(&self) -> Option<Input> {
+        let state = self.0.state.lock().unwrap();
+        let mut state = self.0.wake.wait_while(state, |s| s.waiting()).unwrap();
+        self.0.pop(&mut state).ok()
+    }
+
+    pub(crate) fn recv_blocking_timeout(&self, wait: Duration) -> Result<Input, TryRecvError> {
+        let state = self.0.state.lock().unwrap();
+        let (mut state, _) = self.0.wake.wait_timeout_while(state, wait, |s| s.waiting()).unwrap();
+        self.0.pop(&mut state)
+    }
+
+    pub(crate) fn discard_queued_events(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        let len = state.items.len();
+        state.items.retain(|queued| matches!(queued.item, Input::Pause(_)));
+        if state.items.len() != len { self.0.writable.notify_waiters(); }
+    }
 }
 
 // A second connection must never be able to click through a local prompt.
@@ -542,7 +746,7 @@ impl InputGate {
 struct Channels {
     away: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
-    input: mpsc::Sender<Input>,
+    input: InputSender,
     output: Arc<OutputFence>,
     gate: InputGate,
     response: mpsc::Sender<Msg>,
@@ -686,11 +890,16 @@ async fn run_media(
     updates: &watch::Receiver<media::Settings>,
     observed_gen: &Arc<AtomicU64>,
     local_clip_tx: &mpsc::Sender<LocalClip>,
-    mut input_rx: mpsc::Receiver<Input>,
+    input_rx: InputReceiver,
     mut send_clip: Option<mpsc::Receiver<ClipboardWrite>>,
     locked: &Arc<AtomicBool>,
     privacy: &Arc<crate::privacy::BacklightPrivacy>,
 ) -> Result<()> {
+    struct CloseSession<'a>(&'a InputReceiver);
+    impl Drop for CloseSession<'_> {
+        fn drop(&mut self) { self.0.close_session(); }
+    }
+    let _close_session = CloseSession(&input_rx);
     let _awake = crate::power::Awake::enter();
     let target_fps = Arc::new(AtomicU32::new(60));
     loop {
@@ -734,7 +943,8 @@ async fn run_media(
         let (frame_tx, frames) = mpsc::channel(2);
         let pause = tx.clone();
         let (frame_tx, recycle) = CaptureSink::new(frame_tx, move || pause.is_paused());
-        let (attempt_in_tx, attempt_in_rx) = mpsc::channel(64);
+        input_rx.reopen_attempt();
+        let capture_input = input_rx.clone();
         let (attempt_clip_tx, attempt_clip_rx) = if send_clip.is_some() {
             let (tx, rx) = mpsc::channel(4);
             (Some(tx), Some(rx))
@@ -765,7 +975,7 @@ async fn run_media(
             Display::Wayland => crate::wayland::run(
                 control,
                 frame_tx,
-                attempt_in_rx,
+                capture_input,
                 stopped,
                 attempt_clip_rx,
                 local_clip_c,
@@ -780,7 +990,7 @@ async fn run_media(
                 control,
                 control && (caps & proto::CAN_LOCK_KEYS != 0),
                 frame_tx,
-                attempt_in_rx,
+                capture_input,
                 stopped,
                 attempt_clip_rx,
                 local_clip_c,
@@ -814,10 +1024,6 @@ async fn run_media(
             tokio::select! {
                 biased;
                 res = &mut workers => break res,
-                item = input_rx.recv() => match item {
-                    Some(ev) => { let _ = attempt_in_tx.send(ev).await; }
-                    None => break Ok(()),
-                },
                 clip = async { send_clip.as_mut().unwrap().recv().await }, if send_clip.is_some() => match clip {
                     Some(item) => {
                         if let Some(tx) = &attempt_clip_tx {
@@ -861,7 +1067,7 @@ async fn stream(
 ) -> Result<()> {
     let conn = &lease.conn;
     let _ = send.set_priority(100);
-    let (input, input_rx) = mpsc::channel(64);
+    let (input, input_rx) = input_channel(64);
     let (clip_tx, clipboard) = mpsc::channel(4);
     let (local_clip_tx, local_clip_rx) = mpsc::channel(4);
     let (clips, decisions) = watch::channel(None);
@@ -1024,7 +1230,7 @@ async fn supervise(
                 ch.output.block();
                 ch.gate.files.lock().unwrap().revoke();
                 tx.paused.store(true, Ordering::Release);
-                let _ = ch.input.try_send(Input::Event(Msg::ReleaseAll));
+                ch.input.push_release_all();
                 since = Some(tokio::time::Instant::now());
                 notice = Some(true);
             }
@@ -1159,71 +1365,9 @@ fn printable(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
-/// Motion is the only coalescible input. Keep at most one pending run and
-/// flush it before changing motion kind or dispatching a button/key/wheel.
-/// Key-up, button-up and ReleaseAll are never dropped on a full channel.
-struct Motion {
-    generation: u64,
-    msg: Msg,
-}
-
-impl Motion {
-    fn merge(&mut self, msg: &Msg) -> bool {
-        match (&mut self.msg, msg) {
-            (Msg::MouseMove { x, y }, Msg::MouseMove { x: nx, y: ny }) => {
-                *x = *nx;
-                *y = *ny;
-                true
-            }
-            (Msg::MouseDelta { dx, dy }, Msg::MouseDelta { dx: nx, dy: ny }) => {
-                let (Some(x), Some(y)) = (dx.checked_add(*nx), dy.checked_add(*ny)) else {
-                    return false;
-                };
-                *dx = x;
-                *dy = y;
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
 impl Channels {
     fn permitted(&self, generation: u64) -> bool {
         self.gate.enabled() && self.ready.load(Ordering::Acquire) && self.output.permits(generation)
-    }
-
-    async fn deliver(&self, generation: u64, msg: Msg) -> Result<()> {
-        let permit = self.input.reserve().await?;
-        // Permission may have changed while the backend was busy. A prompt
-        // already releases all held keys as part of its Pause barrier.
-        if self.permitted(generation) {
-            permit.send(Input::Event(msg));
-        }
-        Ok(())
-    }
-
-    async fn queue(&self, pending: &mut Option<Motion>, generation: u64, msg: Msg) -> Result<()> {
-        if pending.as_ref().is_some_and(|p| p.generation != generation) {
-            *pending = None;
-        }
-        if let Some(m) = pending.as_mut()
-            && m.merge(&msg)
-        {
-            return Ok(());
-        }
-        if let Some(m) = pending.take() {
-            self.deliver(m.generation, m.msg).await?;
-        }
-        if !self.permitted(generation) {
-            return Ok(());
-        }
-        if matches!(msg, Msg::MouseMove { .. } | Msg::MouseDelta { .. }) {
-            *pending = Some(Motion { generation, msg });
-        } else {
-            self.deliver(generation, msg).await?;
-        }
-        Ok(())
     }
 }
 
@@ -1233,28 +1377,8 @@ async fn receive(
     ch: &Channels,
     tx: &VideoTx,
 ) -> Result<()> {
-    let mut pending: Option<Motion> = None;
     loop {
-        // read_msg reads a length and body in stages, so never cancel and
-        // restart it just because the motion channel became writable.
-        let read = read_msg(&mut recv);
-        tokio::pin!(read);
-        if pending.is_some() {
-            tokio::select! {
-                biased;
-                slot=ch.input.reserve()=>{
-                    let slot=slot?;
-                    if let Some(m)=pending.take() && ch.permitted(m.generation){
-                        slot.send(Input::Event(m.msg));
-                    }
-                }
-                result=&mut read=>{
-                    handle(result?, access, ch, tx, &mut pending).await?;
-                    continue;
-                }
-            }
-        }
-        handle(read.await?, access, ch, tx, &mut pending).await?;
+        handle(read_msg(&mut recv).await?, access, ch, tx).await?;
     }
 }
 
@@ -1270,7 +1394,6 @@ async fn handle(
     access: &Access,
     ch: &Channels,
     tx: &VideoTx,
-    pending: &mut Option<Motion>,
 ) -> Result<()> {
     let msg = normalize_ime_up(msg);
     let generation = ch.output.generation();
@@ -1306,9 +1429,8 @@ async fn handle(
             tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
                 ch.audio.send_modify(|cfg| cfg.enabled = false);
-                *pending = None;
                 if active {
-                    ch.deliver(generation, Msg::ReleaseAll).await?;
+                    ch.input.push_release_all();
                 }
             } else {
                 ch.key.store(true, Ordering::Release);
@@ -1465,7 +1587,7 @@ async fn handle(
             }
         }
         Msg::LockKeys { .. } if active && matches!(access.display, Display::X11) => {
-            ch.queue(pending, generation, msg).await?
+            ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?
         }
         Msg::MouseMove { .. }
         | Msg::MouseButton { .. }
@@ -1477,7 +1599,7 @@ async fn handle(
         | Msg::ReleaseAll
             if active =>
         {
-            ch.queue(pending, generation, msg).await?
+            ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?
         }
         _ => {}
     }
@@ -1604,8 +1726,8 @@ mod tests {
         Ok((host, peer, local?, remote?))
     }
 
-    pub(super) fn test_channels() -> (Channels, mpsc::Receiver<Input>) {
-        let (input, rx) = mpsc::channel(1);
+    pub(super) fn test_channels() -> (Channels, InputReceiver) {
+        let (input, rx) = input_channel(1);
         let (response, _) = mpsc::channel(2);
         let channels = Channels {
             away: Arc::default(),
@@ -1664,13 +1786,12 @@ mod tests {
             ch.key.clone(),
             ch.output.clone(),
         );
-        let mut pending = None;
-        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx).await?;
         assert!(!ch.lock_on_disconnect.load(Ordering::Acquire));
         ch.allow_lock_wait = true;
-        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx).await?;
         assert!(ch.lock_on_disconnect.load(Ordering::Acquire));
-        handle(Msg::SetLockOnDisconnect { on: false }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::SetLockOnDisconnect { on: false }, &access, &ch, &tx).await?;
         assert!(!ch.lock_on_disconnect.load(Ordering::Acquire));
         Ok(())
     }
@@ -1695,13 +1816,11 @@ mod tests {
             ch.key.clone(),
             ch.output.clone(),
         );
-        let mut pending = None;
         handle(
             Msg::SetPrivacyScreen { on: true, prefer_physical: false },
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
         let reply = resp_rx.try_recv().expect("expected PrivacyScreenState reply");
@@ -1711,55 +1830,23 @@ mod tests {
 
     #[tokio::test]
     async fn full_input_preserves_click_order_and_releases() -> Result<()> {
-        let (ch, mut rx) = test_channels();
-        let mut pending = None;
+        let (ch, rx) = test_channels();
         let generation = ch.output.generation();
         let send = async {
-            ch.queue(
-                &mut pending,
-                generation,
-                Msg::Key {
-                    scan: 0x1d,
-                    down: true,
-                },
-            )
-            .await?;
-            ch.queue(&mut pending, generation, Msg::MouseMove { x: 10, y: 20 })
-                .await?;
-            ch.queue(&mut pending, generation, Msg::MouseMove { x: 25, y: 50 })
-                .await?;
-            ch.queue(
-                &mut pending,
-                generation,
-                Msg::MouseButton {
-                    button: 0,
-                    down: true,
-                },
-            )
-            .await?;
-            ch.queue(&mut pending, generation, Msg::MouseDelta { dx: 3, dy: 4 })
-                .await?;
-            ch.queue(&mut pending, generation, Msg::MouseDelta { dx: 2, dy: -2 })
-                .await?;
-            ch.queue(
-                &mut pending,
-                generation,
-                Msg::MouseButton {
-                    button: 0,
-                    down: false,
-                },
-            )
-            .await?;
-            ch.queue(
-                &mut pending,
-                generation,
-                Msg::Key {
-                    scan: 0x1d,
-                    down: false,
-                },
-            )
-            .await?;
-            ch.queue(&mut pending, generation, Msg::ReleaseAll).await
+            for msg in [
+                Msg::Key { scan: 0x1d, down: true },
+                Msg::MouseMove { x: 10, y: 20 },
+                Msg::MouseMove { x: 25, y: 50 },
+                Msg::MouseButton { button: 0, down: true },
+                Msg::MouseDelta { dx: 3, dy: 4 },
+                Msg::MouseDelta { dx: 2, dy: -2 },
+                Msg::MouseButton { button: 0, down: false },
+                Msg::Key { scan: 0x1d, down: false },
+                Msg::ReleaseAll,
+            ] {
+                ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?;
+            }
+            Ok(())
         };
         let consume = async {
             tokio::task::yield_now().await;
@@ -1798,11 +1885,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pointer_tail_coalesces_only_within_generation_and_without_overflow() -> Result<()> {
+        let (tx, rx) = input_channel(206);
+        for x in 0..200 {
+            tx.send_event(1, Msg::MouseMove { x, y: x }, |_| true).await?;
+        }
+        for (g, msg) in [
+            (2, Msg::MouseMove { x: 3, y: 4 }),
+            (2, Msg::MouseDelta { dx: 2, dy: i16::MAX - 1 }),
+            (2, Msg::MouseDelta { dx: -1, dy: 1 }),
+            (2, Msg::MouseDelta { dx: 5, dy: 1 }), // y overflows: neither axis may merge
+            (2, Msg::Key { scan: 1, down: true }),
+            (2, Msg::MouseDelta { dx: 1, dy: 2 }),
+        ] {
+            tx.send_event(g, msg, |_| true).await?;
+        }
+        for msg in [
+            Msg::MouseMove { x: 199, y: 199 },
+            Msg::MouseMove { x: 3, y: 4 },
+            Msg::MouseDelta { dx: 1, dy: i16::MAX },
+            Msg::MouseDelta { dx: 5, dy: 1 },
+            Msg::Key { scan: 1, down: true },
+            Msg::MouseDelta { dx: 1, dy: 2 },
+        ] {
+            let Input::Event(actual) = rx.try_recv()? else { panic!("missing event") };
+            assert_eq!(actual.encode(), msg.encode());
+        }
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn urgent_release_trims_only_tail_and_bypasses_full_queue() -> Result<()> {
+        let (tx, rx) = input_channel(4);
+        for msg in [
+            Msg::MouseMove { x: 1, y: 1 }, Msg::MouseButton { button: 0, down: true },
+            Msg::MouseMove { x: 2, y: 2 }, Msg::MouseDelta { dx: 3, dy: 3 },
+        ] { tx.send_event(1, msg, |_| true).await?; }
+        tx.push_release_all();
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::MouseMove { x: 1, y: 1 }))));
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::MouseButton { down: true, .. }))));
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::ReleaseAll))));
+        assert!(rx.is_empty());
+
+        let (tx, rx) = input_channel(1);
+        tx.send_event(1, Msg::Key { scan: 1, down: true }, |_| true).await?;
+        tx.push_release_all();
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::Key { down: true, .. }))));
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::ReleaseAll))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_pause_and_wakes_backpressured_writer() -> Result<()> {
+        let (tx, rx) = input_channel(2);
+        let (pause, released) = tokio::sync::oneshot::channel();
+        tx.try_send_pause(pause)?;
+        tx.send_event(1, Msg::MouseMove { x: 1, y: 1 }, |_| true).await?;
+        let send = tx.send_event(1, Msg::MouseButton { button: 0, down: false }, |_| true);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        rx.discard_queued_events();
+        tokio::time::timeout(Duration::from_secs(2), send).await??;
+        let Input::Pause(ack) = rx.try_recv()? else { panic!("discard lost pause") };
+        ack.send(()).unwrap();
+        released.await?;
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(Msg::MouseButton { down: false, .. }))));
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_preserves_event_and_session_close_wakes_peers() -> Result<()> {
+        let (tx, rx) = input_channel(1);
+        let mut cancelled = Box::pin(rx.recv());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        tx.push_release_all();
+        drop(cancelled);
+        assert!(matches!(rx.recv().await, Some(Input::Event(Msg::ReleaseAll))));
+
+        let reader = || {
+            let rx = rx.clone();
+            let (ready, parked) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                ready.send(()).unwrap();
+                rx.recv().await.is_none()
+            });
+            (parked, task)
+        };
+        let (ready_a, a) = reader();
+        let (ready_b, b) = reader();
+        ready_a.await?;
+        ready_b.await?;
+        drop(tx);
+        assert!(tokio::time::timeout(Duration::from_secs(2), async { a.await.unwrap() && b.await.unwrap() }).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attempt_close_wakes_blocking_reader_and_reopen_retires_old_writers() -> Result<()> {
+        let (tx, rx) = input_channel(1);
+        let reader = rx.clone();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || done.send(reader.recv_blocking().is_none()).unwrap());
+        rx.close_attempt();
+        assert!(result.recv_timeout(Duration::from_secs(2))?);
+        worker.join().unwrap();
+        rx.reopen_attempt();
+        tx.push_release_all();
+        {
+            let old = tx.send_event(1, Msg::Key { scan: 7, down: true }, |_| true);
+            tokio::pin!(old);
+            assert!(futures_util::poll!(&mut old).is_pending());
+            rx.close_attempt();
+            rx.reopen_attempt(); // the blocked producer is not polled until after reopen
+            old.await?;
+        }
+        assert!(rx.is_empty() && !rx.is_closed());
+        assert!(matches!(rx.recv_blocking_timeout(Duration::ZERO), Err(TryRecvError::Empty)));
+        tx.send_event(1, Msg::MouseMove { x: 8, y: 9 }, |_| true).await?;
+        assert!(matches!(rx.recv_blocking(), Some(Input::Event(Msg::MouseMove { x: 8, y: 9 }))));
+        drop(tx);
+        rx.reopen_attempt();
+        assert!(matches!(rx.recv_blocking_timeout(Duration::ZERO), Err(TryRecvError::Disconnected)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn blocked_input_cannot_survive_a_consent_barrier() -> Result<()> {
-        let (ch, mut rx) = test_channels();
+        let (ch, rx) = test_channels();
         let generation = ch.output.generation();
-        ch.deliver(generation, Msg::ReleaseAll).await?;
-        let queued = ch.deliver(
+        let send = |g, msg| ch.input.send_event(g, msg, |g| ch.permitted(g));
+        send(generation, Msg::ReleaseAll).await?;
+        let queued = send(
             generation,
             Msg::Key {
                 scan: 1,
@@ -1824,7 +2039,7 @@ mod tests {
         queued.await?;
         assert!(rx.try_recv().is_err());
         ch.gate.view_only();
-        ch.deliver(
+        send(
             ch.output.generation(),
             Msg::Key {
                 scan: 1,
@@ -1845,20 +2060,19 @@ mod tests {
         let tx = VideoTx::start(local, 60, 20e6, ch.key.clone(), ch.output.clone());
         let access = Access { display: Display::X11, control: true, clipboard: true,
             #[cfg(feature = "wayland-host")] portal_lease: None };
-        let mut pending = None;
         let offer = |seq| Msg::ClipOffer { seq, seen: 0, format: rc_viewer::clipboard::FORMAT_TEXT, bytes: 1 };
-        handle(offer(1), &access, &ch, &tx, &mut pending).await?;
+        handle(offer(1), &access, &ch, &tx).await?;
         assert!(ch.clips.borrow().unwrap().allowed);
-        handle(Msg::SetClipboardSync { enabled: false }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::SetClipboardSync { enabled: false }, &access, &ch, &tx).await?;
         assert!(ch.gate.enabled() && !ch.gate.clipboard_enabled());
         assert!(!ch.clips.borrow().unwrap().allowed);
-        handle(offer(2), &access, &ch, &tx, &mut pending).await?;
+        handle(offer(2), &access, &ch, &tx).await?;
         assert_eq!(ch.clips.borrow().unwrap().offer.0, 2);
         assert!(!ch.clips.borrow().unwrap().allowed && errors.try_recv().is_err());
-        handle(Msg::SetClipboardSync { enabled: true }, &access, &ch, &tx, &mut pending).await?;
-        handle(offer(2), &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::SetClipboardSync { enabled: true }, &access, &ch, &tx).await?;
+        handle(offer(2), &access, &ch, &tx).await?;
         assert!(!ch.clips.borrow().unwrap().allowed);
-        handle(offer(3), &access, &ch, &tx, &mut pending).await?;
+        handle(offer(3), &access, &ch, &tx).await?;
         assert!(ch.clips.borrow().unwrap().allowed);
         Ok(())
     }
@@ -1884,7 +2098,6 @@ mod tests {
             #[cfg(feature = "wayland-host")]
             portal_lease: None,
         };
-        let mut pending = None;
 
         // Initial Msg::Audio arrives right after Hello, before frame 0 sets ch.ready.
         handle(
@@ -1892,13 +2105,12 @@ mod tests {
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
         assert!(audio_rx.borrow().enabled, "initial audio enable should not be swallowed before ready");
 
         let cfg = proto::AudioCfg { channels: 1, lossless: true, max_rate_hz: 96_000, ..Default::default() };
-        handle(Msg::Audio(cfg), &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::Audio(cfg), &access, &ch, &tx).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Going away pauses audio without forgetting the viewer's audio preference.
@@ -1909,13 +2121,12 @@ mod tests {
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
         assert!(!audio_rx.borrow().enabled);
 
         // Returning from away restores audio.
-        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Explicitly disabling audio stays disabled across away/resume.
@@ -1927,7 +2138,6 @@ mod tests {
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
         assert!(!audio_rx.borrow().enabled);
@@ -1938,10 +2148,9 @@ mod tests {
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
-        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx).await?;
         assert!(!audio_rx.borrow().enabled);
 
         // View-only gate rejects audio enable.
@@ -1951,7 +2160,6 @@ mod tests {
             &access,
             &ch,
             &tx,
-            &mut pending,
         )
         .await?;
         assert!(!audio_rx.borrow().enabled);

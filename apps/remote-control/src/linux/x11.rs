@@ -19,12 +19,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::sync::{mpsc::{Receiver, Sender, error::TrySendError}, watch};
+use tokio::sync::{mpsc::{Receiver, Sender, error::{TryRecvError, TrySendError}}, watch};
 use x11rb::{
     connection::Connection,
     protocol::{
         Event as XEvent,
         dpms,
+        randr::{ConnectionExt as _, NotifyMask},
         screensaver::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
         xkb::ConnectionExt as _,
@@ -34,7 +35,7 @@ use x11rb::{
 };
 
 use crate::{
-    host::{CaptureSink, ClipboardWrite, CursorShape, CursorSync, Input, LocalClip},
+    host::{CaptureSink, ClipboardWrite, CursorShape, CursorSync, Input, InputReceiver, LocalClip},
     input,
     proto::{CursorImage, MAX_CURSOR_SIDE, Msg},
     wayland::Locked,
@@ -289,11 +290,75 @@ fn apply(
     })
 }
 
+// Closing an attempt wakes both the queue consumer and the parked capture thread,
+// including on an early error or unwind. The session queue itself remains reusable.
+#[derive(Clone)]
+struct EndAttempt {
+    stopped: Arc<AtomicBool>,
+    input: InputReceiver,
+    capture: std::thread::Thread,
+}
+
+impl Drop for EndAttempt {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.input.close_attempt();
+        self.capture.unpark();
+    }
+}
+
+fn prefer_locked(first: Result<()>, second: Result<()>) -> Result<()> {
+    if second.as_ref().is_err_and(|e| e.is::<Locked>()) { second } else { first.and(second) }
+}
+
+fn run_input(
+    conn: &RustConnection, root: u32, size: (u16, u16), input: &InputReceiver,
+    wants_lock_keys: bool, response: &Sender<Msg>, open: impl Fn() -> bool,
+) -> Result<()> {
+    let mut controls = controls::Controls::new(conn, root)?;
+    let supported = controls.lock_keys_supported();
+    if wants_lock_keys && supported != 0 {
+        let _ = response.try_send(Msg::LockKeysReady { supported });
+    }
+    let mut next_notice = Instant::now();
+    let mut next_saver_check = next_notice;
+    let dirty = Cell::new(false);
+    let mut guard = || {
+        check_display(conn, &dirty)?;
+        let now = Instant::now();
+        if now >= next_saver_check {
+            screen_active(conn, root)?;
+            next_saver_check = now + Duration::from_millis(500);
+        }
+        ensure!(open(), "Xorg session ended");
+        Ok(())
+    };
+    while let Some(event) = input.recv_blocking() {
+        if !open() { return Ok(()); }
+        match event {
+            Input::Pause(ack) => {
+                controls.pause()?;
+                guard()?;
+                let _ = ack.send(());
+            }
+            Input::Event(msg) => {
+                if let Some(message) = apply(&mut controls, &msg, size.0, size.1, &mut guard)?
+                    && Instant::now() >= next_notice
+                {
+                    let _ = response.try_send(Msg::VirtualDisplayError { message });
+                    next_notice = Instant::now() + Duration::from_secs(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run(
     control: bool,
     wants_lock_keys: bool,
     sink: CaptureSink,
-    mut input: Receiver<Input>,
+    input: InputReceiver,
     stopped: Arc<AtomicBool>,
     clipboard: Option<Receiver<ClipboardWrite>>,
     local_clips: Sender<LocalClip>,
@@ -316,131 +381,188 @@ pub fn run(
             Ok::<_, anyhow::Error>(login)
         }).await
     }).context("login session check timed out")??;
-    let mut revoked = runtime.spawn(async move { login.revoked().await });
-    let (conn, screen) = RustConnection::connect(None)?;
-    let screen = &conn.setup().roots[screen];
-    let root = screen.root;
-    ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "XWayland is not a desktop capture backend");
-    watch_saver(&conn, root)?;
-    let mut image = image::Image::new(&conn, screen)?;
-    let mut cursor = X11Cursor::new(&conn, root, image.width, image.height, cursor);
-    let cursor_dirty = Cell::new(false);
-    let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
-    if wants_lock_keys
-        && let Some(ref c) = controls
-    {
-        let supported = c.lock_keys_supported();
-        if supported != 0 {
-            let _ = response.try_send(Msg::LockKeysReady { supported });
+    let end = EndAttempt { stopped: stopped.clone(), input: input.clone(), capture: std::thread::current() };
+    let end_revoked = end.clone();
+    let revoked = runtime.spawn(async move {
+        let _end = end_revoked;
+        login.revoked().await
+    });
+    let result = (|| {
+        let (conn, screen) = RustConnection::connect(None)?;
+        let screen = &conn.setup().roots[screen];
+        let root = screen.root;
+        ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "XWayland is not a desktop capture backend");
+        // Subscribe before capture samples the authorized geometry: a resize or
+        // saver cycle during setup must be visible before the first input packet.
+        let input_conn = if control {
+            let (c, s) = RustConnection::connect(None)?;
+            let r = c.setup().roots[s].root;
+            c.randr_select_input(r, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)?.check()?;
+            watch_saver(&c, r)?;
+            Some((c, r))
+        } else { None };
+        watch_saver(&conn, root)?;
+        let mut image = image::Image::new(&conn, screen)?;
+        let size = (image.width, image.height);
+        let mut cursor = X11Cursor::new(&conn, root, size.0, size.1, cursor);
+        let cursor_dirty = Cell::new(false);
+        if let Some(incoming) = clipboard {
+            clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
         }
-    }
-    if let Some(incoming) = clipboard {
-        clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
-    }
-    let frames = &sink.frames;
-    let mut next_frame = Instant::now();
-    let mut next_notice = next_frame;
-    let mut next_saver_check = next_frame;
-    while !stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed() {
-        let mut guard = |input: &Receiver<Input>| {
-            ensure!(!stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed(),
-                "Xorg session ended");
-            // Drain subscribed events before every input without an extra X round trip.
+        let frames = &sink.frames;
+        let open = || !stopped.load(Ordering::Acquire) && !frames.is_closed() && !input.is_closed() && !response.is_closed();
+        let guard = || -> Result<()> {
             check_display(&conn, &cursor_dirty)?;
-            if revoked.is_finished() {
-                stopped.store(true, Ordering::Release);
-                let result = runtime.block_on(&mut revoked).context("login monitor task failed")?;
-                if let Err(error) = result {
-                    crate::log!("X11 desktop authorization ended: {error:#}");
-                    return Err(error);
-                }
-                bail!("login monitor stopped");
-            }
-            ensure!(!stopped.load(Ordering::Acquire) && !input.is_closed()
-                && !frames.is_closed() && !response.is_closed(), "desktop authorization ended");
+            ensure!(open(), "Xorg session ended");
             Ok(())
         };
-        let now = Instant::now();
-        if now >= next_saver_check {
-            screen_active(&conn, root)?;
-            next_saver_check = now + Duration::from_millis(500);
-        }
-        if now >= next_frame {
-            guard(&input)?;
-            if cursor_dirty.replace(false) {
-                cursor.refresh_shape(&conn);
-            }
-            if !control {
-                cursor.poll_pos(&conn, root, image.width, image.height);
-            }
-            let fps = target_fps.load(Ordering::Relaxed).clamp(1, 144);
-            let step = Duration::from_nanos(1_000_000_000 / u64::from(fps));
-            next_frame += step;
-            if next_frame <= Instant::now() {
-                next_frame = Instant::now() + step;
-            }
-            if !(sink.paused)() {
-                match frames.try_reserve() {
-                    Ok(slot) => {
-                        let frame = image.capture(refresh(), || sink.pool.try_recv().unwrap_or_default())?;
-                        guard(&input)?;
-                        if let Some(frame) = frame {
-                            slot.send(frame);
+        let mut capture = || -> Result<()> {
+            let mut next_frame = Instant::now();
+            let mut next_saver_check = next_frame;
+            while open() {
+                let now = Instant::now();
+                if now >= next_saver_check {
+                    screen_active(&conn, root)?;
+                    next_saver_check = now + Duration::from_millis(500);
+                }
+                if now >= next_frame {
+                    check_display(&conn, &cursor_dirty)?;
+                    if !open() { break; }
+                    if cursor_dirty.replace(false) {
+                        cursor.refresh_shape(&conn);
+                    }
+                    if !control {
+                        cursor.poll_pos(&conn, root, image.width, image.height);
+                    }
+                    let fps = target_fps.load(Ordering::Relaxed).clamp(1, 144);
+                    let step = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+                    next_frame += step;
+                    if next_frame <= Instant::now() {
+                        next_frame = Instant::now() + step;
+                    }
+                    if !(sink.paused)() {
+                        match frames.try_reserve() {
+                            Ok(slot) => {
+                                let frame = image.capture(refresh(), || sink.pool.try_recv().unwrap_or_default())?;
+                                check_display(&conn, &cursor_dirty)?;
+                                if !open() { break; }
+                                if let Some(frame) = frame {
+                                    slot.send(frame);
+                                }
+                            }
+                            Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
+                            Err(TrySendError::Closed(_)) => break,
                         }
                     }
-                    Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
-                    Err(TrySendError::Closed(_)) => break,
                 }
-            }
-        }
-        let mut msg = match input.try_recv() {
-            Ok(m) => Some(m),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                let deadline = if (sink.paused)() { next_saver_check } else { next_frame.min(next_saver_check) };
+                let paused = (sink.paused)();
+                let deadline = if paused { next_saver_check } else { next_frame.min(next_saver_check) };
                 let wait = deadline.saturating_duration_since(Instant::now());
-                if wait.is_zero() {
-                    None
+                if control {
+                    std::thread::park_timeout(if paused { wait.min(Duration::from_millis(50)) } else { wait });
                 } else {
-                    match runtime.block_on(tokio::time::timeout(wait, input.recv())) {
-                        Ok(Some(m)) => Some(m),
-                        Ok(None) => break,
-                        Err(_) => None,
+                    match input.recv_blocking_timeout(wait) {
+                        Ok(Input::Pause(ack)) => { guard()?; let _ = ack.send(()); }
+                        Err(TryRecvError::Disconnected) => break,
+                        _ => {}
                     }
                 }
             }
+            Ok(())
         };
-        if let Some(m) = msg.take() {
-            match m {
-                Input::Pause(ack) => {
-                    if let Some(controls) = &mut controls {
-                        controls.pause()?;
-                    }
-                    guard(&input)?;
-                    let _ = ack.send(());
-                }
-                Input::Event(msg) => {
-                    if let Some(controls) = &mut controls
-                        && let Some(message) = apply(controls, &msg, image.width, image.height, || guard(&input))?
-                        && Instant::now() >= next_notice
-                    {
-                        // A repeated unsupported key must not block releases or flood the viewer.
-                        if let Err(TrySendError::Closed(_)) = response.try_send(Msg::VirtualDisplayError { message }) {
-                            break;
-                        }
-                        next_notice = Instant::now() + Duration::from_secs(1);
-                    }
-                }
+        std::thread::scope(|scope| {
+            let worker = input_conn.map(|(c, root)| {
+                let end_input = end.clone();
+                let (input, response) = (&input, &response);
+                scope.spawn(move || {
+                    let _end = end_input;
+                    run_input(&c, root, size, input, wants_lock_keys, response, open)
+                })
+            });
+            let capture_result = { let _end = end; capture() };
+            match worker {
+                Some(w) => prefer_locked(capture_result, w.join().expect("Xorg input thread panicked")),
+                None => capture_result,
             }
-        }
+        })
+    })();
+    // Await cancellation too: no old monitor may close a later, reopened attempt.
+    revoked.abort();
+    match runtime.block_on(revoked) {
+        Ok(Err(e)) => prefer_locked(Err(e), result),
+        Ok(Ok(())) => prefer_locked(Err(anyhow::anyhow!("login monitor stopped")), result),
+        Err(e) if e.is_cancelled() => result,
+        Err(e) => prefer_locked(Err(e).context("login monitor task failed"), result),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::Event;
+
+    #[test]
+    fn lock_reason_survives_peer_shutdown() {
+        let locked = || Err(anyhow::Error::new(Locked("test")));
+        let ended = || Err(anyhow::anyhow!("peer ended"));
+        assert!(prefer_locked(locked(), ended()).unwrap_err().is::<Locked>());
+        assert!(prefer_locked(ended(), locked()).unwrap_err().is::<Locked>());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated disposable Xvfb with RC_TEST_XVFB matching DISPLAY"]
+    fn xvfb_independent_input() -> Result<()> {
+        use x11rb::protocol::xproto::KeyButMask;
+        local_session()?;
+        ensure!(std::env::var("RC_TEST_XVFB")? == std::env::var("DISPLAY")?, "not a disposable display");
+        let (observer, s) = RustConnection::connect(None)?;
+        let root = observer.setup().roots[s].root;
+        observer.warp_pointer(0u32, root, 0, 0, 0, 0, 32, 16)?.check()?;
+        // Dropping a motion cookie must route protocol errors to the event stream.
+        let mut invalid = controls::Controls::new(&observer, observer.generate_id()?)?;
+        invalid.dispatch(&[Event::Move { x: 1.0, y: 1.0 }], || Ok(()))?;
+        observer.get_input_focus()?.reply()?;
+        assert!(check_display(&observer, &Cell::new(false)).unwrap_err().to_string().contains("Xorg protocol error"));
+        let (conn, _) = RustConnection::connect(None)?;
+        watch_saver(&conn, root)?;
+        let (tx, rx) = crate::host::input_channel(8);
+        rx.reopen_attempt();
+        let (reply, _notices) = tokio::sync::mpsc::channel(8);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| run_input(&conn, root, (640, 480), &rx, false, &reply, || !rx.is_closed()));
+            let drive = (|| -> Result<()> {
+                let send = |msg| rt.block_on(tx.send_event(1, msg, |_| true));
+                let wait = |x: i16, y: i16, down: bool| -> Result<()> {
+                    let until = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let p = observer.query_pointer(root)?.reply()?;
+                        if (p.root_x, p.root_y, p.mask.contains(KeyButMask::BUTTON1)) == (x, y, down) { return Ok(()); }
+                        ensure!(Instant::now() < until, "Xvfb did not observe ({x}, {y}, {down})");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                };
+                // No frame tick, reply on the injection connection, or following button flushes these moves.
+                send(Msg::MouseMove { x: 0, y: 0 })?;
+                wait(0, 0, false)?;
+                send(Msg::MouseDelta { dx: 3, dy: 2 })?;
+                wait(3, 2, false)?;
+                send(Msg::MouseButton { button: 0, down: true })?;
+                wait(3, 2, true)?;
+                let (ack, done) = tokio::sync::oneshot::channel();
+                rt.block_on(tx.send_pause(ack))?;
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), done).await })??;
+                wait(3, 2, false)?;
+                send(Msg::MouseButton { button: 0, down: true })?;
+                wait(3, 2, true)
+            })();
+            drop(tx);
+            worker.join().unwrap()?;
+            drive?;
+            assert!(!observer.query_pointer(root)?.reply()?.mask.contains(KeyButMask::BUTTON1));
+            Ok(())
+        })
+    }
 
     #[test]
     fn no_wayland_or_tcp_fallback() {

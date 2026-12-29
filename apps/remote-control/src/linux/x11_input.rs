@@ -260,10 +260,10 @@ impl<'a> Controls<'a> {
                     self.press(BUTTON, button, down)?;
                 }
                 Event::Move { x, y } => {
-                    self.conn.xtest_fake_input(MOTION, 0, 0, self.root, x.round() as i16, y.round() as i16, 0)?.check()?;
+                    self.conn.xtest_fake_input(MOTION, 0, 0, self.root, x.round() as i16, y.round() as i16, 0)?;
                 }
                 Event::Relative { dx, dy } => {
-                    self.conn.xtest_fake_input(MOTION, 1, 0, self.root, dx as i16, dy as i16, 0)?.check()?;
+                    self.conn.xtest_fake_input(MOTION, 1, 0, self.root, dx as i16, dy as i16, 0)?;
                 }
                 Event::Axis { x, y } => {
                     for (axis, delta, negative, positive) in [(0, x, 6, 7), (1, y, 4, 5)] {
@@ -323,6 +323,7 @@ impl<'a> Controls<'a> {
                 Event::Text { .. } => bail!("mixed input packet"),
             }
         }
+        self.conn.flush()?;
         Ok(Delivery::Applied)
     }
 }

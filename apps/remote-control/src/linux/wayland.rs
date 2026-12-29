@@ -11,7 +11,7 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}};
 #[cfg(feature = "wayland-host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "wayland-host")]
-use crate::host::{CaptureSink, ClipboardWrite, Input, InputGate, LocalClip};
+use crate::host::{CaptureSink, ClipboardWrite, Input, InputGate, InputReceiver, LocalClip};
 
 #[cfg(feature = "wayland-host")]
 #[path = "capture.rs"]
@@ -445,7 +445,7 @@ pub(crate) async fn set_backlight(name: &str, brightness: u32) -> Result<()> {
 struct Job {
     gate: InputGate,
     frames: std::rc::Rc<CaptureSink>,
-    input: mpsc::Receiver<Input>,
+    input: InputReceiver,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
     outbound: Option<mpsc::Sender<LocalClip>>,
     stopped: Arc<AtomicBool>,
@@ -469,7 +469,7 @@ impl Job {
 
     fn revoke(&mut self) {
         self.stopped.store(true, Ordering::Release);
-        self.input.close();
+        self.input.close_attempt();
         while self.input.try_recv().is_ok() {}
         self.clipboard.take();
         self.outbound.take();
@@ -481,7 +481,7 @@ impl Job {
 pub(crate) fn run(
     control: bool,
     frames: CaptureSink,
-    input: mpsc::Receiver<Input>,
+    input: InputReceiver,
     stopped: Arc<AtomicBool>,
     clipboard: Option<mpsc::Receiver<ClipboardWrite>>,
     local_clip_tx: mpsc::Sender<LocalClip>,
@@ -530,7 +530,7 @@ mod tests {
     fn revocation_discards_pending_input_and_clipboard_requests() {
         let (sender, _) = mpsc::channel(1);
         let frames = std::rc::Rc::new(CaptureSink::new(sender, || false).0);
-        let (tx, input) = mpsc::channel(1);
+        let (tx, input) = crate::host::input_channel(1);
         let (clipboard, rx) = mpsc::channel(1);
         let (outbound, mut requests) = mpsc::channel(1);
         let (response, _) = mpsc::channel(1);
@@ -549,7 +549,7 @@ mod tests {
         };
         let (pause, mut ack) = tokio::sync::oneshot::channel();
         let (applied, mut reply) = tokio::sync::oneshot::channel();
-        assert!(tx.try_send(Input::Pause(pause)).is_ok());
+        assert!(tx.try_send_pause(pause).is_ok());
         assert!(clipboard.try_send(ClipboardWrite { content: crate::host::IncomingClip::Text("pending".into()), applied }).is_ok());
         assert!(job.outbound.as_ref().unwrap().try_send(LocalClip::Text("pending".into())).is_ok());
         job.revoke();

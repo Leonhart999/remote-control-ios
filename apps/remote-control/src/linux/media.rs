@@ -353,7 +353,7 @@ mod tests {
         for n in 0..3 {
             if n > 0 {
                 handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },
-                    &access, &ch, &tx, &mut None).await?;
+                    &access, &ch, &tx).await?;
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
             frames.send(Frame { width: 640, height: 360, stride: 2560, bgra: vec![0; 640*360*4] }).await?;

@@ -25,9 +25,9 @@ use crate::proto::{AudioCfg, Msg, STREAM_CLIPBOARD};
 pub(super) const CLIP_LIMIT: usize = 1024 * 1024;
 
 #[cfg(test)]
-async fn pause(input: &mpsc::Sender<super::Input>) -> Result<()> {
+async fn pause(input: &super::InputSender) -> Result<()> {
     let (reply, released) = tokio::sync::oneshot::channel();
-    input.send(super::Input::Pause(reply)).await?;
+    input.send_pause(reply).await?;
     released.await?;
     Ok(())
 }
@@ -804,8 +804,8 @@ mod tests {
 
     #[tokio::test]
     async fn pause_waits_for_both_queue_space_and_backend_release() {
-        let (tx, mut rx) = mpsc::channel(1);
-        assert!(tx.try_send(super::super::Input::Event(Msg::ReleaseAll)).is_ok());
+        let (tx, rx) = super::super::input_channel(1);
+        tx.push_release_all();
         let barrier = pause(&tx);
         tokio::pin!(barrier);
         tokio::select! {
@@ -823,7 +823,7 @@ mod tests {
         };
         ack.send(()).unwrap();
         barrier.await.unwrap();
-        drop(rx);
+        rx.close_session();
         assert!(pause(&tx).await.is_err());
     }
 }

@@ -356,7 +356,7 @@ struct Controller<'a> {
 impl Controller<'_> {
     async fn drive(mut self, job: &mut Job, geometry: capture::Geometry) -> Result<()> {
         // Reject pre-authorization events, but don't drop a pending consent barrier.
-        let mut stale = job.input.len();
+        job.input.discard_queued_events();
         loop {
             let item = match &mut self.backend {
                 Backend::Eis(client) => tokio::select! {
@@ -373,11 +373,10 @@ impl Controller<'_> {
                     // The host stops accepting remote input before sending Pause.
                     // Complete every key/button release before a local dialog appears.
                     self.release_all().await;
-                    stale = job.input.len();
+                    job.input.discard_queued_events();
                     let _ = ack.send(());
                     continue;
                 }
-                Input::Event(_) if stale > 0 => { stale -= 1; continue; }
                 Input::Event(crate::proto::Msg::ReleaseAll) => {
                     self.release_all().await;
                     continue;
@@ -1425,7 +1424,7 @@ mod tests {
             let (response, mut notices) = mpsc::channel(2);
             let (cursor_sync, _) = tokio::sync::watch::channel(Default::default());
             let gate = InputGate::new(true, response);
-            let (tx, input) = mpsc::channel(2);
+            let (tx, input) = crate::host::input_channel(2);
             let (clip, rx) = mpsc::channel(1);
             let (outbound, out) = mpsc::channel(1);
             let (sender, _video) = mpsc::channel(1);
@@ -1442,8 +1441,9 @@ mod tests {
                 key: Arc::new(AtomicBool::new(false)),
             };
             let (pause, mut ack) = oneshot::channel();
-            assert!(tx.try_send(Input::Event(Msg::ReleaseAll)).is_ok());
-            assert!(tx.try_send(Input::Pause(pause)).is_ok());
+            tx.push_release_all();
+            assert!(!job.input.is_empty());
+            assert!(tx.try_send_pause(pause).is_ok());
             assert!(!granted(&mut job, devices));
             assert!(job.input.is_empty() && ack.try_recv().is_ok());
             assert!(clip.is_closed() && out.is_closed());
