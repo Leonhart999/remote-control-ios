@@ -42,7 +42,7 @@ pub use actions::{
     on_char, on_key, on_no_display_changed, on_privacy_changed, refresh, send_files,
     set_file_jobs, set_file_transfer, update, wants_keyboard,
 };
-pub(crate) use actions::{dock_caption_accepts, drop_index_in_ui, scroll_tabs};
+pub(crate) use actions::{dock_caption_accepts, drop_caption_accepts, drop_index_in_ui, scroll_tabs};
 pub use layout::paint_caption;
 pub(crate) use layout::publish_caption;
 pub use state::{CAPTION, Tone, caption_bg};

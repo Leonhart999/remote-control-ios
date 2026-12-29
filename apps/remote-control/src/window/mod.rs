@@ -111,7 +111,7 @@ use placement::{
     bring_to_foreground, caption_px, place_picture, resolve_initial_placement, save_current_window_pref,
     show_quietly, toggle_fullscreen_on_ui,
 };
-pub(crate) use proc::invalidate_caption;
+pub(crate) use proc::{handle_drop_files, invalidate_caption};
 use proc::{picture_proc, wndproc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -622,13 +622,13 @@ fn open_existing_session_window(
             None,
         )?;
         win.picture.store(pic.0 as isize, Ordering::Relaxed);
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
-        windows::Win32::UI::Shell::DragAcceptFiles(pic, true);
+        // File drops are enabled by the toolbar after it has the current transfer capabilities.
         // Coloured while still hidden, so the wrong frame tone never flashes.
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         crate::toolbar::try_create(hwnd)?;
+        crate::toolbar::refresh();
         place_picture(hwnd);
         set_title(hwnd, title);
         // A window popped out of another one opens only once it is connected,

@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::c_void,
     sync::{
         Arc, Mutex,
@@ -41,7 +41,7 @@ use objc2_app_kit::{
     NSFontWeightMedium, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem,
     NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSModalResponseCancel,
     NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
-    NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField,
+    NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField,
     NSControlSize, NSGestureRecognizerState, NSPanGestureRecognizer,
     NSSegmentedControl, NSSegmentSwitchTracking, NSSlider, NSStackView,
     NSTextAlignment,
@@ -50,7 +50,7 @@ use objc2_app_kit::{
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
@@ -973,37 +973,6 @@ define_class!(
 
     unsafe impl NSObjectProtocol for PictureView {}
 
-    unsafe impl NSDraggingDestination for PictureView {
-        #[unsafe(method(draggingEntered:))]
-        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            let _scope = self.ivars().owner.bind();
-            let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
-            if !caps.can_drop || pasteboard_file_paths(&sender.draggingPasteboard()).is_empty() {
-                NSDragOperation::None
-            } else {
-                NSDragOperation::Copy
-            }
-        }
-
-        #[unsafe(method(performDragOperation:))]
-        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            let _scope = self.ivars().owner.bind();
-            let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
-            if !caps.can_drop {
-                false
-            } else {
-                let paths = pasteboard_file_paths(&sender.draggingPasteboard());
-                if paths.is_empty() {
-                    false
-                } else {
-                    crate::toolbar::send_files(paths);
-                    show_files_popover();
-                    true
-                }
-            }
-        }
-    }
-
     impl PictureView {
         #[unsafe(method(layout))]
         fn layout(&self) {
@@ -1411,20 +1380,30 @@ impl HudView {
     }
 }
 
-fn pasteboard_file_paths(pb: &NSPasteboard) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    if let Some(items) = pb.pasteboardItems() {
-        let file_url_type = NSString::from_str("public.file-url");
-        for item in items.iter() {
-            if let Some(s) = item.stringForType(&file_url_type)
-                && let Some(url) = NSURL::URLWithString(&s)
-                && let Some(p) = url.path()
-            {
-                files.push(std::path::PathBuf::from(p.to_string()));
-            }
-        }
+fn allowed_drop_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<std::path::PathBuf> {
+    if !viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_drop {
+        return Vec::new();
     }
-    files
+    crate::clipboard::pasteboard_file_paths(&sender.draggingPasteboard())
+}
+
+impl Owner {
+    fn drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        let _scope = self.bind();
+        if allowed_drop_paths(sender).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy }
+    }
+
+    fn perform_drop(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+        let _scope = self.bind();
+        send_files_with_popover(allowed_drop_paths(sender))
+    }
+}
+
+fn send_files_with_popover(paths: Vec<std::path::PathBuf>) -> bool {
+    if paths.is_empty() { return false; }
+    show_files_popover();
+    crate::toolbar::send_files(paths);
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1686,7 +1665,7 @@ struct TargetState {
     sound_item: RefCell<Option<Retained<NSToolbarItem>>>,
     files_item: RefCell<Option<Retained<NSToolbarItem>>>,
     files_button: RefCell<Option<Retained<NSButton>>>,
-    files_popover: RefCell<Option<Retained<files_popover::FilesPopover>>>,
+    files_popover: OnceCell<Retained<files_popover::FilesPopover>>,
     pinned: Cell<bool>,
     fullscreen_item: RefCell<Option<Retained<NSToolbarItem>>>,
     session_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -2083,7 +2062,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
 fn close_files_popover() {
     let pop = with_ui_cell(|cell| {
         cell.try_borrow().ok().and_then(|ui| {
-            ui.as_ref().and_then(|u| u.target.ivars().files_popover.borrow().clone())
+            ui.as_ref().and_then(|u| u.target.ivars().files_popover.get().cloned())
         })
     });
     if let Some(pop) = pop {
@@ -2092,16 +2071,13 @@ fn close_files_popover() {
 }
 
 fn show_files_popover() {
-    let pair = with_ui_cell(|cell| {
-        cell.try_borrow().ok().and_then(|ui| {
-            let u = ui.as_ref()?;
-            let pop = u.target.ivars().files_popover.borrow().clone()?;
-            let btn = u.target.ivars().files_button.borrow().clone()?;
-            Some((pop, btn))
-        })
+    let ui = with_ui_cell(|cell| {
+        cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|u| (u.target.clone(), u.view.clone())))
     });
-    if let Some((pop, btn)) = pair {
-        pop.show(&btn);
+    if let Some((target, picture)) = ui {
+        let pop = target.ivars().files_popover.get_or_init(|| files_popover::FilesPopover::new(target.mtm()));
+        let button = target.ivars().files_button.borrow().clone();
+        pop.show(button.as_deref(), &picture);
     }
 }
 
@@ -2136,12 +2112,9 @@ pub(self) fn open_send_files_panel() {
         let paths: Vec<std::path::PathBuf> = panel_cb
             .URLs()
             .iter()
-            .filter_map(|u| u.path().map(|p| std::path::PathBuf::from(p.to_string())))
+            .filter_map(|url| crate::clipboard::file_url_path(&url))
             .collect();
-        if !paths.is_empty() {
-            crate::toolbar::send_files(paths);
-            show_files_popover();
-        }
+        send_files_with_popover(paths);
     });
     panel.beginSheetModalForWindow_completionHandler(&win, &block);
     wake_ui();
@@ -2404,9 +2377,6 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         if insert {
             target.ivars().files_item.replace(Some(item.clone()));
             target.ivars().files_button.replace(Some(btn));
-            if target.ivars().files_popover.borrow().is_none() {
-                target.ivars().files_popover.replace(Some(files_popover::FilesPopover::new(mtm)));
-            }
         }
         return Some(item);
     }
@@ -2767,6 +2737,19 @@ define_class!(
         }
     }
 
+    // AppKit sends a registered window's destination messages to its delegate.
+    unsafe impl NSDraggingDestination for Target {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.ivars().owner.drag_operation(sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            self.ivars().owner.perform_drop(sender)
+        }
+    }
+
     unsafe impl NSWindowDelegate for Target {
         #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
         fn full_presentation(
@@ -2788,7 +2771,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
             let _scope = self.ivars().owner.bind();
-            if let Some(pop) = self.ivars().files_popover.borrow().clone() {
+            if let Some(pop) = self.ivars().files_popover.get() {
                 pop.close();
             }
             if self.ivars().watching.replace(false) {
@@ -3062,11 +3045,12 @@ define_class!(
         }
 
         #[unsafe(method(toggleFilesPopover:))]
-        fn toggle_files_popover(&self, sender: &NSButton) {
+        fn toggle_files_popover(&self, _sender: &NSButton) {
             let _scope = self.ivars().owner.bind();
-            let pop = self.ivars().files_popover.borrow().clone();
-            if let Some(pop) = pop {
-                pop.toggle(sender);
+            if let Some(pop) = self.ivars().files_popover.get().filter(|p| p.is_shown()) {
+                pop.close();
+            } else {
+                show_files_popover();
             }
         }
 
@@ -3776,7 +3760,7 @@ fn make_window(
     win.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     win.setAcceptsMouseMovedEvents(true);
     let view = PictureView::new(mtm, rect);
-    view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+    win.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     view.setWantsLayer(true);
     let layer = view.layer().ok_or_else(|| anyhow::anyhow!("the picture view has no layer"))?;
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
@@ -4095,7 +4079,7 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     if let (Some(item), Some(btn)) = (files_item, files_btn.as_ref()) {
         update_files_chrome(&item, btn, &file_jobs);
     }
-    if let Some(pop) = target.ivars().files_popover.borrow().clone() {
+    if let Some(pop) = target.ivars().files_popover.get() {
         pop.refresh_if_shown(&file_jobs);
     }
     if let Some(item) = target.ivars().fullscreen_item.borrow().clone() {

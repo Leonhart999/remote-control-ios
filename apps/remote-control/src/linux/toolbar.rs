@@ -86,11 +86,38 @@ pub(crate) enum TabAction {
 pub(crate) struct ToolbarSession {
     info: Mutex<Info>,
     file_peer: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>>,
-    file_jobs: Mutex<Vec<crate::files::TransferJobSnapshot>>,
+    file_jobs: Mutex<FileJobs>,
     file_picker_err: Mutex<Option<String>>,
     open_files_popup: AtomicBool,
 }
 
+#[derive(Default)]
+struct FileJobs {
+    rows: Vec<crate::files::TransferJobSnapshot>,
+    autoclose_armed: bool,
+}
+
+impl FileJobs {
+    fn active(&self) -> bool {
+        use crate::files::Phase;
+        self.rows.iter().any(|j| matches!(j.phase, Phase::Preparing | Phase::Transferring | Phase::Reconnecting))
+    }
+
+    fn begin_view(&mut self) {
+        self.autoclose_armed = self.active();
+    }
+
+    fn update(&mut self, jobs: Vec<crate::files::TransferJobSnapshot>) {
+        self.rows = jobs;
+        // Observe activity on publication, even if a small transfer finishes between paints.
+        self.autoclose_armed |= self.active();
+    }
+
+    fn should_autoclose(&self) -> bool {
+        self.autoclose_armed && !self.rows.is_empty()
+            && self.rows.iter().all(|j| j.phase == crate::files::Phase::Completed)
+    }
+}
 pub fn info() -> Info {
     window::current_instance().toolbar.info.lock().unwrap().clone()
 }
@@ -123,15 +150,20 @@ pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTra
     let session = window::current_instance();
     *session.toolbar.file_peer.lock().unwrap() = target;
     if empty {
-        session.toolbar.file_jobs.lock().unwrap().clear();
+        *session.toolbar.file_jobs.lock().unwrap() = FileJobs::default();
         *session.toolbar.file_picker_err.lock().unwrap() = None;
     }
     refresh();
 }
 
 pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
-    *window::current_instance().toolbar.file_jobs.lock().unwrap() = jobs;
+    window::current_instance().toolbar.file_jobs.lock().unwrap().update(jobs);
     refresh();
+}
+
+pub(crate) fn can_drop_files() -> bool {
+    let session = window::current_instance();
+    viewer_menu::files_caps(window::input(), session.toolbar.file_peer.lock().unwrap().is_some()).can_drop
 }
 
 pub fn send_files(sources: Vec<std::path::PathBuf>) {
@@ -144,6 +176,7 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
         return;
     }
     if let Some((peer, handle)) = peer_opt {
+        session.toolbar.file_jobs.lock().unwrap().begin_view();
         let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
         session.toolbar.open_files_popup.store(true, Ordering::Release);
         refresh();
@@ -157,26 +190,11 @@ fn pick_files_async() {
         Err(e) => {
             crate::log!("files: file picker failed: {e:#}");
             *window::current_instance().toolbar.file_picker_err.lock().unwrap() = Some(
-                tr(
-                    "无法打开文件选择器，可直接拖入文件发送",
-                    "File picker unavailable; drop files here to send",
-                )
-                .into(),
+                tr("无法打开文件选择器", "File picker unavailable").into(),
             );
             refresh();
         }
     }));
-}
-
-fn has_active_files() -> bool {
-    window::current_instance().toolbar.file_jobs.lock().unwrap().iter().any(|j| {
-        matches!(
-            j.phase,
-            crate::files::Phase::Preparing
-                | crate::files::Phase::Transferring
-                | crate::files::Phase::Reconnecting
-        )
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,6 +878,9 @@ impl ToolbarUi {
         if self.popup == Some(target) {
             self.set_popup(None);
         } else {
+            if target == Popup::Files {
+                window::current_instance().toolbar.file_jobs.lock().unwrap().begin_view();
+            }
             self.popup_anchor_x = Some(anchor_x);
             self.set_popup(Some(target));
         }
@@ -871,6 +892,7 @@ impl ToolbarUi {
         win: &Window,
         fullscreen: bool,
         pinned: bool,
+        file_drop_hovered: bool,
     ) -> ToolbarOutput {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
@@ -914,12 +936,17 @@ impl ToolbarUi {
             if self.popup != Some(Popup::Files) {
                 self.popup_anchor_x = None;
             }
+            self.files_autoclose_at = None;
             self.set_popup(Some(Popup::Files));
         }
 
         let info = info();
         let pal = Palette::current();
         let screen = ctx.content_rect();
+        if file_drop_hovered && can_drop_files() {
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("rc_file_drop")))
+                .rect_stroke(screen, 0, Stroke::new(2.0, pal.slider_fill), StrokeKind::Inside);
+        }
         let mut out = ToolbarOutput::default();
         self.bar_rect = None;
         self.popup_rect = None;
@@ -1353,8 +1380,7 @@ impl ToolbarUi {
                 }
             } else if can_hover_switch && resp.hovered() {
                 if let Some(target) = target_popup.filter(|&t| self.popup != Some(t)) {
-                    self.popup_anchor_x = Some(resp.rect.center().x);
-                    self.set_popup(Some(target));
+                    self.toggle_popup(target, resp.rect.center().x);
                 }
             }
         }
@@ -1461,7 +1487,7 @@ impl ToolbarUi {
         };
         let x = (anchor_x - width * 0.5).clamp(8.0, (screen.width() - width - 8.0).max(8.0));
         let glass = window::ENABLE_LIQUID_GLASS;
-        let mut files_all_completed = false;
+        let mut files_should_autoclose = false;
 
         let resp = egui::Area::new(Id::new("rc_toolbar_popup"))
             .order(egui::Order::Tooltip)
@@ -1474,7 +1500,7 @@ impl ToolbarUi {
                     match pop {
                         Popup::Stats => self.popup_stats(ui, info, pal),
                         Popup::DisplayCreate => self.popup_display_create(ui, pal, glass),
-                        Popup::Files => files_all_completed = self.popup_files(ui, pal, glass),
+                        Popup::Files => files_should_autoclose = self.popup_files(ui, pal, glass),
                         Popup::Guide => self.popup_guide(ui, pal, glass),
                         Popup::Unlock => self.popup_unlock(ui, pal, glass),
                         _ => {}
@@ -1492,7 +1518,7 @@ impl ToolbarUi {
         }
         if pop == Popup::Files {
             let hovered = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
-            if files_all_completed && !hovered {
+            if files_should_autoclose && !hovered {
                 let deadline = *self
                     .files_autoclose_at
                     .get_or_insert(now + Duration::from_millis(2500));
@@ -1758,10 +1784,12 @@ impl ToolbarUi {
     fn popup_files(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) -> bool {
         use crate::files::{Direction, FileCommand, Phase};
         let session = window::current_instance();
-        let jobs = session.toolbar.file_jobs.lock().unwrap().clone();
+        let (jobs, should_autoclose) = {
+            let files = session.toolbar.file_jobs.lock().unwrap();
+            (files.rows.clone(), files.should_autoclose())
+        };
         let handle = session.toolbar.file_peer.lock().unwrap().as_ref().map(|(_, h)| h.clone());
         let caps = viewer_menu::files_caps(window::input(), handle.is_some());
-        let all_completed = !jobs.is_empty() && jobs.iter().all(|j| j.phase == Phase::Completed);
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("文件传输", "File transfer")).size(13.0).strong().color(pal.text));
@@ -1790,8 +1818,10 @@ impl ToolbarUi {
             ui.add_space(4.0);
         }
         if jobs.is_empty() {
-            let hint = if caps.can_drop {
-                tr("拖入文件到此窗口即可发送", "Drop files onto this window to send")
+            let hint = if caps.can_drop && self.x11 {
+                tr("拖入本机文件到窗口即可发送", "Drop local files onto this window to send")
+            } else if caps.can_send {
+                tr("点击「发送文件」选择本机文件", "Choose local files with Send files")
             } else if !window::input() {
                 tr("只读会话无法发送文件", "File transfer is unavailable in a read-only session")
             } else {
@@ -1903,7 +1933,7 @@ impl ToolbarUi {
                 }
             });
 
-        all_completed
+        should_autoclose
     }
 
     fn popup_unlock(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
@@ -2354,7 +2384,7 @@ fn icon_tooltip(icon: BarIcon, privacy_screen: bool) -> String {
                 main.into()
             }
         }
-        BarIcon::Files => tr("文件传输（也可直接拖入文件）", "File transfer (or drop files here)").into(),
+        BarIcon::Files => tr("文件传输", "File transfer").into(),
         BarIcon::More => {
             if window::detached() {
                 if host_mac {
@@ -2500,7 +2530,7 @@ fn icon_btn(
             poly(&[(8.0, 2.5), (8.0, 10.2)]);
             poly(&[(5.2, 5.3), (8.0, 2.5), (10.8, 5.3)]);
             poly(&[(2.8, 10.5), (2.8, 13.2), (13.2, 13.2), (13.2, 10.5)]);
-            if has_active_files() {
+            if window::current_instance().toolbar.file_jobs.lock().unwrap().active() {
                 p.circle_filled(Pos2::new(rect.right() - 5.0, rect.top() + 5.0), 3.0, pal.green);
             }
         }
@@ -3106,6 +3136,32 @@ fn hsep(ui: &mut egui::Ui, color: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoclose_requires_fresh_activity_not_reopened_history() {
+        use crate::files::{Direction, Phase, TransferJobSnapshot};
+        let job = |phase| TransferJobSnapshot {
+            job_id: "file".into(), peer_id: "peer".into(), direction: Direction::Send, phase,
+            title: "file".into(), files_done: 0, files_total: 1, bytes_done: 0, bytes_total: 1,
+            speed_bps: 0.0, eta_secs: None, primary_saved_path: None, saved_file_paths: None,
+            saved_dir: None, error_message: None, can_retry: false, can_cancel: false, updated_at_ms: 0,
+        };
+        let mut files = FileJobs::default();
+        files.update(vec![job(Phase::Preparing)]);
+        files.update(vec![job(Phase::Completed)]); // both before the next paint
+        assert!(files.should_autoclose());
+        files.begin_view();
+        files.update(vec![job(Phase::Completed)]);
+        assert!(!files.should_autoclose());
+        files.update(vec![job(Phase::Reconnecting)]);
+        files.begin_view();
+        assert!(!files.should_autoclose());
+        files.update(vec![job(Phase::Failed)]);
+        assert!(!files.should_autoclose());
+        files.update(vec![job(Phase::Transferring)]);
+        files.update(vec![job(Phase::Completed)]);
+        assert!(files.should_autoclose());
+    }
 
     #[test]
     fn pill_click_expands_and_drag_repositions_without_expanding() {

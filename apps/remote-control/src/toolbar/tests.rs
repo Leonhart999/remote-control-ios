@@ -24,6 +24,7 @@ pub(super) fn test_state() -> State {
         tip_at: None,
         hide_at: None,
         files_autoclose_at: None,
+        files_autoclose_armed: false,
         files_hover: false,
         measure_dc: None,
         stats: false,

@@ -63,7 +63,7 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
                 main.into()
             }
         }
-        Part::Files => tr("文件传输（也可直接拖入文件）", "File transfer (or drop files here)").into(),
+        Part::Files => tr("文件传输", "File transfer").into(),
         Part::More => {
             if window::detached() {
                 tr("更多：Ctrl+Alt+Del、终端、指南", "More: Ctrl+Alt+Del, terminal, guide").into()
@@ -1242,7 +1242,7 @@ pub(super) fn paint_files_panel(
         } else if !caps.can_drop {
             tr("文件传输通道连接中…", "Connecting file transfer…")
         } else {
-            tr("直接拖入窗口即可发送", "Drop files onto window to send")
+            tr("拖入本机文件到窗口即可发送", "Drop local files onto this window to send")
         };
         c.text(
             &rect(r.left + inset_x, y, r.right - inset_x, y + px(24)),
@@ -2068,7 +2068,8 @@ fn place_and_paint_layered(hwnd: HWND, r: RECT, repaint: bool, paint_fn: impl Fn
 }
 
 pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
-    let Some(owner) = with(|st| st.owner) else { return; };
+    let Some((owner, pop_hwnd, files_menu)) = with(|st| (st.owner, st.pop_hwnd, st.files_menu)) else { return; };
+    sync_file_drop(owner, pop_hwnd, files_menu);
     if window::boss_hidden() || unsafe { IsIconic(owner).as_bool() } {
         let pic = window::picture();
         if crate::liquid_glass::clear_overlay(pic) {
@@ -2232,6 +2233,22 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
 
 fn floating_strip() -> Option<TabStrip> {
     window::current_tab_strip().filter(|s| s.tabs.len() > 1 || s.tabs.iter().any(|tab| !tab.screens.is_empty()))
+}
+
+fn sync_file_drop(owner: HWND, pop_hwnd: HWND, files_menu: bool) {
+    let win = window::current_instance();
+    let has_peer = win.toolbar.file_peer.lock().unwrap().is_some();
+    let can_drop = crate::viewer_menu::files_caps(window::input(), has_peer).can_drop;
+    let pic = window::picture();
+    unsafe {
+        windows::Win32::UI::Shell::DragAcceptFiles(owner, can_drop);
+        if !pic.0.is_null() {
+            windows::Win32::UI::Shell::DragAcceptFiles(pic, can_drop);
+        }
+        if !pop_hwnd.0.is_null() {
+            windows::Win32::UI::Shell::DragAcceptFiles(pop_hwnd, can_drop && files_menu);
+        }
+    }
 }
 
 fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: i32, tabs: bool) -> Layout {

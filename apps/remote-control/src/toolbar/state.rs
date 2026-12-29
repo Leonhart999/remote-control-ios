@@ -633,6 +633,8 @@ pub(super) struct State {
     pub(super) tip_at: Option<Instant>,
     pub(super) hide_at: Option<Instant>,
     pub(super) files_autoclose_at: Option<Instant>,
+    /// Armed only after this open panel has observed an active transfer round.
+    pub(super) files_autoclose_armed: bool,
     pub(super) files_hover: bool,
     pub(super) measure_dc: Option<super::layout::MeasureDc>,
     pub(super) stats: bool,
@@ -761,6 +763,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         | std::mem::take(&mut s.monitor_menu)
         | std::mem::take(&mut s.more_menu);
     if closed {
+        s.files_autoclose_armed = false;
         s.more_guide = false;
         s.sliders.clear();
         s.slider_hover = None;
@@ -842,13 +845,6 @@ impl ToolbarInstance {
     pub(super) fn all_files_completed(&self) -> bool {
         let jobs = self.file_jobs.lock().unwrap();
         !jobs.is_empty() && jobs.iter().all(|j| j.phase == crate::files::Phase::Completed)
-    }
-
-    pub(super) fn clear_completed_files(&self) {
-        self.file_jobs
-            .lock()
-            .unwrap()
-            .retain(|j| j.phase != crate::files::Phase::Completed);
     }
 
 

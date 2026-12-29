@@ -136,9 +136,31 @@ fn spawn_send(
         let title = sources.first().and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::i18n::tr("文件传输", "File transfer").into());
+        hub.upsert(TransferJobSnapshot {
+            job_id: job_id.clone(), peer_id: peer.to_string(), direction: Direction::Send,
+            phase: Phase::Preparing, title: title.clone(), files_done: 0, files_total: 0,
+            bytes_done: 0, bytes_total: 0, speed_bps: 0.0, eta_secs: None,
+            primary_saved_path: None, saved_dir: None, saved_file_paths: None,
+            error_message: None, can_retry: false, can_cancel: true,
+            updated_at_ms: TransferJobSnapshot::now_ms(),
+        });
         let scan = tokio::task::spawn_blocking(move || {
             rc_files::collect_sources(&sources).map(|entries| (entries, sources))
-        }).await;
+        });
+        let scan = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                hub.upsert(TransferJobSnapshot {
+                    job_id, peer_id: peer.to_string(), direction: Direction::Send, phase: Phase::Cancelled,
+                    title, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0,
+                    speed_bps: 0.0, eta_secs: None, primary_saved_path: None, saved_dir: None, saved_file_paths: None,
+                    error_message: None, can_retry: false, can_cancel: false,
+                    updated_at_ms: TransferJobSnapshot::now_ms(),
+                });
+                return;
+            }
+            res = scan => res,
+        };
         let (collected, sources) = match scan.unwrap_or_else(|join_error| Err(join_error.into())) {
             Ok(batch) => batch,
             Err(e) => {
@@ -256,6 +278,12 @@ mod tests {
                     match inbox.recv().await.expect("file client stopped") {
                         FileUiEvent::Jobs(jobs) => {
                             let job = jobs.into_iter().next().expect("missing failed job");
+                            if job.phase == Phase::Preparing {
+                                assert_eq!(job.title, "missing.txt");
+                                assert_eq!(job.files_total, 0);
+                                assert_eq!(job.bytes_total, 0);
+                                continue;
+                            }
                             assert_eq!(job.phase, Phase::Failed);
                             assert_eq!(job.title, "missing.txt");
                             assert!(!job.can_retry && !job.can_cancel);

@@ -2664,6 +2664,8 @@ struct ActiveViewer {
     egui_state: egui_winit::State,
     gpu: GpuState,
     toolbar: ToolbarUi,
+    dropped_files: Vec<PathBuf>,
+    file_drop_hovered: bool,
     router: KeyRouter,
     mod_swap: crate::keys::ModSwapLatch,
     modifiers: ModifiersState,
@@ -2764,6 +2766,8 @@ impl ViewerApp {
             egui_state,
             gpu,
             toolbar,
+            dropped_files: Vec::new(),
+            file_drop_hovered: false,
             router: KeyRouter::default(),
             mod_swap: crate::keys::ModSwapLatch::default(),
             modifiers: ModifiersState::empty(),
@@ -2962,6 +2966,9 @@ impl ViewerApp {
 
 impl ActiveViewer {
     fn switch_to(&mut self, instance: Arc<WindowInstance>) {
+        // A presenter can switch tabs between DroppedFile and about_to_wait.
+        self.dropped_files.clear();
+        self.file_drop_hovered = false;
         self.instance = instance;
         self.instance.fullscreen.store(self.fullscreen, Ordering::Release);
         self.window.set_title(&name());
@@ -3220,7 +3227,7 @@ impl ActiveViewer {
 
         let mut tb_out = toolbar::ToolbarOutput::default();
         let mut out = self.ctx.run_ui(raw, |ui| {
-            tb_out = self.toolbar.show(ui, &self.window, self.fullscreen, self.pinned);
+            tb_out = self.toolbar.show(ui, &self.window, self.fullscreen, self.pinned, self.file_drop_hovered);
         });
         if self.toolbar.has_popup() && self.game_mouse {
             self.stop_game_mouse();
@@ -3948,8 +3955,19 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
                     v.window.request_redraw();
                 }
             }
-            WindowEvent::DroppedFile(ref path) => {
-                crate::toolbar::send_files(vec![path.clone()]);
+            WindowEvent::HoveredFile(_) => {
+                v.file_drop_hovered = true;
+                v.window.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                v.file_drop_hovered = false;
+                v.window.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                v.file_drop_hovered = false;
+                if toolbar::can_drop_files() {
+                    v.dropped_files.push(path);
+                }
                 v.window.request_redraw();
             }
             other => {
@@ -3969,6 +3987,9 @@ impl ApplicationHandler<ViewerEvent> for ViewerApp {
         let mut next = None;
         for viewer in self.windows.values_mut() {
             let _binding = bind_instance(viewer.instance.clone());
+            if !viewer.dropped_files.is_empty() {
+                toolbar::send_files(std::mem::take(&mut viewer.dropped_files));
+            }
             let esc_deadline = viewer
                 .esc_down_at
                 .filter(|_| viewer.game_mouse)
@@ -4226,6 +4247,57 @@ mod tests {
         assert_eq!(x11_client_drop(owner, f64::NAN, 70.0, 1.0), None);
     }
 
+    #[test]
+    #[ignore = "requires an isolated X11 display and a wgpu adapter"]
+    fn dropped_files_flush_once_to_their_own_viewer() {
+        use crate::files::{FileCommand, FileTransferHandle};
+        use winit::platform::{pump_events::EventLoopExtPumpEvents, x11::EventLoopBuilderExtX11};
+
+        let mut events = EventLoop::<ViewerEvent>::with_user_event()
+            .with_x11().with_any_thread(true).build().unwrap();
+        let mut app = ViewerApp::new(events.create_proxy(), true);
+        let mut ran = false;
+        #[allow(deprecated)]
+        events.pump_events(Some(Duration::ZERO), |event, el| {
+            if !matches!(event, winit::event::Event::Resumed) { return; }
+            let mut open = |key| {
+                let instance = Arc::new(WindowInstance::empty());
+                let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+                instance.state.set(WindowState::new(CtrlTx::new(tx, Instant::now()), (640, 400), true, false)).ok().unwrap();
+                let (handle, rx) = FileTransferHandle::channel();
+                let peer = iroh::SecretKey::from_bytes(&[key; 32]).public();
+                let viewer = with_instance(instance.clone(), || {
+                    toolbar::set_file_transfer(Some((peer, handle)));
+                    app.init_viewer(el, instance, false).unwrap()
+                });
+                let id = viewer.window.id();
+                app.windows.insert(id, viewer);
+                (id, peer, rx)
+            };
+            let (a, peer_a, mut rx_a) = open(1);
+            let (b, peer_b, mut rx_b) = open(2);
+            app.window_event(el, a, WindowEvent::HoveredFile("first".into()));
+            assert!(app.windows[&a].file_drop_hovered && !app.windows[&b].file_drop_hovered);
+            app.window_event(el, a, WindowEvent::HoveredFileCancelled);
+            assert!(!app.windows[&a].file_drop_hovered);
+            for (id, path) in [(a, "first"), (b, "other"), (a, "second")] {
+                app.window_event(el, id, WindowEvent::DroppedFile(path.into()));
+            }
+            assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
+            app.about_to_wait(el);
+            for (rx, peer, expected) in [
+                (&mut rx_a, peer_a, vec![PathBuf::from("first"), "second".into()]),
+                (&mut rx_b, peer_b, vec![PathBuf::from("other")]),
+            ] {
+                assert!(matches!(rx.try_recv(), Ok(FileCommand::Send { peer: to, sources }) if to == peer && sources == expected));
+            }
+            app.about_to_wait(el);
+            assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
+            ran = true;
+        });
+        assert!(ran);
+    }
+
     // Exercises the actual winit presenter and event routing under xvfb-run.
     #[test]
     #[ignore = "requires an isolated X11 display and a wgpu adapter"]
@@ -4283,7 +4355,7 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 500.0))),
             ..Default::default()
         };
-        let _ = b.with(|| viewer.ctx.run_ui(raw, |ui| { viewer.toolbar.show(ui, &viewer.window, false, false); }));
+        let _ = b.with(|| viewer.ctx.run_ui(raw, |ui| { viewer.toolbar.show(ui, &viewer.window, false, false, false); }));
         let strip = viewer.toolbar.tab_drop_zone().unwrap();
         let point = |x| Pos2::new(x, strip.center().y);
         let first = point(strip.left() + 10.0);

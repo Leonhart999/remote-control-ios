@@ -10,11 +10,12 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameDarkAqua, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton,
     NSCellImagePosition, NSColor, NSControlSize, NSEvent, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSFontWeightRegular, NSImageView, NSLineBreakMode,
+    NSPasteboardTypeFileURL, NSPopover, NSPopoverBehavior,
     NSPopoverDelegate, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScrollView,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewController,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewController, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer};
 
 use crate::{
     files::{Phase, TransferJobSnapshot, format_bytes},
@@ -64,7 +65,8 @@ pub(super) struct PopoverState {
     owner: super::Owner,
     ui: OnceCell<Widgets>,
     rows: RefCell<Vec<JobRowUi>>,
-    timer: RefCell<Option<Retained<NSTimer>>>,
+    completed_at_open: RefCell<Option<String>>,
+    timer: RefCell<Option<(String, Retained<NSTimer>)>>,
     hovered: Cell<bool>,
 }
 
@@ -94,6 +96,18 @@ define_class!(
     struct ContentView;
 
     unsafe impl NSObjectProtocol for ContentView {}
+
+    unsafe impl NSDraggingDestination for ContentView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.ivars().load().map_or(NSDragOperation::None, |c| c.ivars().owner.drag_operation(sender))
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            self.ivars().load().is_some_and(|c| c.ivars().owner.perform_drop(sender))
+        }
+    }
 
     impl ContentView {
         #[unsafe(method(isFlipped))]
@@ -166,10 +180,12 @@ define_class!(
         #[unsafe(method(autoCloseTimerFired:))]
         fn auto_close_timer_fired(&self, _timer: &NSTimer) {
             let _scope = self.ivars().owner.bind();
-            self.ivars().timer.replace(None);
+            let Some((scheduled, _)) = self.ivars().timer.take() else { return };
             let jobs = toolbar::file_jobs();
-            if self.is_shown() && !self.ivars().hovered.get() && all_completed(&jobs) {
+            if self.new_completion(&jobs) == Some(scheduled.as_str()) {
                 self.close();
+            } else {
+                self.update_auto_close(&jobs);
             }
         }
     }
@@ -179,8 +195,10 @@ pub(super) fn is_active_phase(phase: Phase) -> bool {
     matches!(phase, Phase::Preparing | Phase::Transferring | Phase::Reconnecting)
 }
 
-fn all_completed(jobs: &[TransferJobSnapshot]) -> bool {
-    !jobs.is_empty() && jobs.iter().all(|j| j.phase == Phase::Completed)
+// The file hub inserts new jobs at the front and updates existing jobs in place.
+fn completed_since<'a>(jobs: &'a [TransferJobSnapshot], acknowledged: Option<&str>) -> Option<&'a str> {
+    let id = jobs.first()?.job_id.as_str();
+    (Some(id) != acknowledged && jobs.iter().all(|j| j.phase == Phase::Completed)).then_some(id)
 }
 
 fn fmt_eta(secs: u64) -> String {
@@ -272,6 +290,7 @@ impl FilesPopover {
             )
         };
         content.addTrackingArea(&area);
+        content.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
 
         let make_btn = |title: &str, icon: &str, x: f64, action| -> Retained<NSButton> {
             let btn = unsafe {
@@ -329,7 +348,7 @@ impl FilesPopover {
         vc.setView(&content);
 
         let popover = NSPopover::init(NSPopover::alloc(mtm));
-        popover.setBehavior(NSPopoverBehavior::Transient);
+        popover.setBehavior(NSPopoverBehavior::Semitransient);
         popover.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
         popover.setContentViewController(Some(&vc));
         popover.setDelegate(Some(ProtocolObject::from_ref(&*ctrl)));
@@ -346,20 +365,26 @@ impl FilesPopover {
         self.ui().popover.isShown()
     }
 
-    pub(super) fn toggle(&self, anchor: &NSButton) {
-        if self.is_shown() {
-            self.close();
-        } else {
-            self.show(anchor);
-        }
-    }
-
-    pub(super) fn show(&self, anchor: &NSButton) {
+    pub(super) fn show(&self, button: Option<&NSButton>, picture: &NSView) {
         let jobs = toolbar::file_jobs();
         self.sync_ui(&jobs);
+        // An explicit show (including a second drop) acknowledges what's already finished.
+        self.ivars().completed_at_open.replace(completed_since(&jobs, None).map(str::to_owned));
         let p = &self.ui().popover;
         if !p.isShown() {
-            p.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, NSRectEdge::MinY);
+            let button = button.filter(|b| !b.isHiddenOrHasHiddenAncestor() && b.window().is_some()
+                && picture.window().is_some_and(|w| !w.styleMask().contains(NSWindowStyleMask::FullScreen)
+                    && w.toolbar().is_some_and(|t| t.isVisible())));
+            if let Some(b) = button {
+                p.showRelativeToRect_ofView_preferredEdge(b.bounds(), b, NSRectEdge::MinY);
+            } else {
+                // PictureView is flipped: its top edge is bounds.origin.y (visibleRect can extend
+                // above bounds into negative y on macOS 14+ when clipsToBounds is false, which makes
+                // NSPopover silently refuse to show).
+                let bounds = picture.bounds();
+                let top = NSPoint::new(bounds.origin.x + (bounds.size.width - 1.0) * 0.5, bounds.origin.y);
+                p.showRelativeToRect_ofView_preferredEdge(NSRect::new(top, NSSize::new(1.0, 1.0)), picture, NSRectEdge::MaxY);
+            }
         }
         self.update_auto_close(&jobs);
     }
@@ -391,27 +416,27 @@ impl FilesPopover {
     }
 
     fn cancel_timer(&self) {
-        if let Some(t) = self.ivars().timer.replace(None) {
+        if let Some((_, t)) = self.ivars().timer.take() {
             t.invalidate();
         }
     }
 
+    fn new_completion<'a>(&self, jobs: &'a [TransferJobSnapshot]) -> Option<&'a str> {
+        if !self.is_shown() || self.ivars().hovered.get() { return None; }
+        completed_since(jobs, self.ivars().completed_at_open.borrow().as_deref())
+    }
+
     fn update_auto_close(&self, jobs: &[TransferJobSnapshot]) {
-        if self.is_shown() && !self.ivars().hovered.get() && all_completed(jobs) {
-            if self.ivars().timer.borrow().is_none() {
-                let timer = unsafe {
-                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                        AUTO_CLOSE_SECS,
-                        self,
-                        sel!(autoCloseTimerFired:),
-                        None,
-                        false,
-                    )
-                };
-                self.ivars().timer.replace(Some(timer));
-            }
-        } else {
-            self.cancel_timer();
+        let next = self.new_completion(jobs);
+        if self.ivars().timer.borrow().as_ref().map(|(id, _)| id.as_str()) == next { return; }
+        self.cancel_timer();
+        if let Some(id) = next {
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    AUTO_CLOSE_SECS, self, sel!(autoCloseTimerFired:), None, false,
+                )
+            };
+            self.ivars().timer.replace(Some((id.to_owned(), timer)));
         }
     }
 
@@ -424,7 +449,7 @@ impl FilesPopover {
         ui.empty_lbl.setHidden(!jobs.is_empty());
         if jobs.is_empty() {
             let hint = if caps.can_send {
-                tr("拖入文件到此窗口即可发送", "Drop files onto this window to send")
+                tr("拖入本机文件到窗口即可发送", "Drop local files onto this window to send")
             } else if !window::input() {
                 tr("只读会话无法发送文件", "File transfer is unavailable in a read-only session")
             } else {

@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -156,26 +156,29 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
     read_with_root(pb, &paste_root())
 }
 
+pub(crate) fn file_url_path(url: &NSURL) -> Option<PathBuf> {
+    if !url.isFileURL() { return None; }
+    Some(PathBuf::from(url.filePathURL()?.path()?.to_string()))
+}
+
+pub(crate) fn pasteboard_file_paths(pb: &NSPasteboard) -> Vec<PathBuf> {
+    let Some(items) = pb.pasteboardItems() else { return Vec::new() };
+    items.iter().filter_map(|item| {
+        let s = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+        let url = NSURL::URLWithString(&s)?;
+        file_url_path(&url)
+    }).collect()
+}
+
 fn read_with_root(pb: &NSPasteboard, root: &Path) -> Option<Content> {
+    let files = pasteboard_file_paths(pb);
+    if !files.is_empty() {
+        // Do not re-offer a different session's private staged files.
+        let real_root = fs::canonicalize(root).ok();
+        if files.iter().any(|p| is_under_paste_root(p, root, real_root.as_deref())) { return None; }
+        return Some(Content::Files(files));
+    }
     unsafe {
-        if let Some(items) = pb.pasteboardItems() {
-            let mut files = Vec::new();
-            for item in items.iter() {
-                if let Some(s) = item.stringForType(&NSString::from_str("public.file-url")) {
-                    if let Some(url) = NSURL::URLWithString(&s)
-                        && let Some(p) = url.path()
-                    {
-                        files.push(PathBuf::from(p.to_string()));
-                    }
-                }
-            }
-            if !files.is_empty() {
-                // Do not re-offer a different session's private staged files.
-                let real_root = fs::canonicalize(root).ok();
-                if files.iter().any(|p| is_under_paste_root(p, root, real_root.as_deref())) { return None; }
-                return Some(Content::Files(files));
-            }
-        }
         for ty in [NSPasteboardTypePNG, NSPasteboardTypeTIFF] {
             if let Some(data) = pb.dataForType(ty) {
                 if let Some(img) = image_from_data(&data, ty == NSPasteboardTypePNG) {
@@ -1035,6 +1038,32 @@ mod paste_tests {
         objc2::rc::autoreleasepool(|_| {
             let pb = TestPasteboard(NSPasteboard::pasteboardWithUniqueName());
             f(&pb.0)
+        })
+    }
+
+    #[test]
+    fn finder_file_reference_follows_rename_but_non_file_url_is_not_a_path() -> Result<()> {
+        with_test_pasteboard(|pb| {
+            let tmp = TestRoot::new();
+            fs::create_dir(&tmp.0)?;
+            let old = tmp.0.join("before");
+            let new = tmp.0.join("after");
+            fs::write(&old, b"x")?;
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&old.to_string_lossy()));
+            let reference = url.fileReferenceURL().context("no file reference")?;
+            assert!(reference.isFileReferenceURL());
+            let value = reference.absoluteString().context("no file reference string")?;
+            fs::rename(old, &new)?;
+            let ty = unsafe { NSPasteboardTypeFileURL };
+            assert!(pb.setString_forType(&value, ty));
+            let paths = pasteboard_file_paths(pb);
+            assert_eq!(paths.len(), 1);
+            assert_eq!(fs::canonicalize(&paths[0])?, fs::canonicalize(new)?);
+            assert_eq!(read(pb), Some(Content::Files(paths)));
+            pb.clearContents();
+            assert!(pb.setString_forType(&NSString::from_str("https://example.invalid/file"), ty));
+            assert!(pasteboard_file_paths(pb).is_empty());
+            Ok(())
         })
     }
 

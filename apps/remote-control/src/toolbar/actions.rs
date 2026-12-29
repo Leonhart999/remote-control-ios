@@ -418,6 +418,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             tip_at: None,
             hide_at: None,
             files_autoclose_at: None,
+            files_autoclose_armed: false,
             files_hover: false,
             measure_dc: None,
             stats: false,
@@ -643,6 +644,23 @@ pub fn caption_hit(x: i32, y: i32) -> u32 {
         Some(Hot::Close) => HTCLOSE,
         None | Some(_) => HTCAPTION,
     }
+}
+
+pub(crate) fn drop_caption_accepts(pt: POINT) -> bool {
+    with(|s| {
+        if s.full {
+            return true;
+        }
+        let session = crate::window::current_instance().session_id.load(Ordering::Acquire);
+        let monitor = crate::window::monitors().0;
+        match s.caption.iter().find(|(_, r)| gdi::inside(r, pt.x, pt.y)).map(|(hot, _)| *hot) {
+            None => true,
+            Some(Hot::Tab(id)) => id.0 == session,
+            Some(Hot::Screen(id, index)) => id.0 == session && index == monitor,
+            _ => false,
+        }
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn dock_caption_accepts(pt: POINT, session: Option<crate::tabs::SessionId>) -> bool {
@@ -1332,7 +1350,13 @@ pub(super) fn sync_timers(hwnd: HWND, st: &mut State) {
     };
     set_deadline(hwnd, TIMER_TIP, &mut st.tip_at, tip.filter(|t| *t > now), now);
     let win = crate::window::current_instance();
-    let files_done = st.files_menu && !st.files_hover && win.toolbar.all_files_completed();
+    if st.files_menu && win.toolbar.has_active_files() {
+        st.files_autoclose_armed = true;
+    }
+    let files_done = st.files_menu
+        && !st.files_hover
+        && st.files_autoclose_armed
+        && win.toolbar.all_files_completed();
     let files_at = files_done.then(|| st.files_autoclose_at.unwrap_or(now + FILES_AUTOCLOSE));
     set_deadline(hwnd, TIMER_FILES_AUTOCLOSE, &mut st.files_autoclose_at, files_at, now);
 }
@@ -1346,9 +1370,12 @@ fn timer_fired(hwnd: HWND, id: usize) {
             }
             set_deadline(hwnd, id, &mut st.files_autoclose_at, None, now);
             let win = crate::window::current_instance();
-            if st.files_menu && !st.files_hover && win.toolbar.all_files_completed() {
+            if st.files_menu
+                && !st.files_hover
+                && st.files_autoclose_armed
+                && win.toolbar.all_files_completed()
+            {
                 dismiss_popup_state(st);
-                win.toolbar.clear_completed_files();
                 sync_timers(hwnd, st);
                 return (false, true);
             }
@@ -1571,8 +1598,20 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(0)
             }
             WM_APP_FILES_SENT => {
-                with(|s| s.open = true);
+                with(|s| {
+                    let collapsed = s.full && !s.open;
+                    s.open = true;
+                    if collapsed {
+                        start_animation(hwnd, s);
+                    }
+                });
                 set_popup(|s| &mut s.files_menu, |_| true);
+                with(|s| {
+                    if s.files_menu {
+                        s.files_autoclose_armed = true;
+                        sync_timers(hwnd, s);
+                    }
+                });
                 LRESULT(0)
             }
             WM_APP_UPDATE => {
@@ -1743,6 +1782,10 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_DROPFILES => {
+                crate::window::handle_drop_files(hwnd, wp, false);
+                LRESULT(0)
+            },
             WM_PAINT => {
                 let _ = ValidateRect(Some(hwnd), None);
                 LRESULT(0)

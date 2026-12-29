@@ -90,11 +90,25 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
 }
 
-unsafe fn handle_drop_files(wparam: WPARAM) {
+pub(crate) unsafe fn handle_drop_files(hwnd: HWND, wparam: WPARAM, check_caption: bool) {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
-    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 
     let hdrop = HDROP(wparam.0 as *mut _);
+    if check_caption {
+        let mut point = POINT::default();
+        let _ = unsafe { DragQueryPoint(hdrop, &mut point) };
+        let owner = crate::window::hwnd();
+        if hwnd != owner && !owner.0.is_null() {
+            let _ = unsafe { ClientToScreen(hwnd, &mut point) };
+            let _ = unsafe { ScreenToClient(owner, &mut point) };
+        }
+        if !crate::toolbar::drop_caption_accepts(point) {
+            unsafe { DragFinish(hdrop); }
+            return;
+        }
+    }
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
     let mut paths = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -153,7 +167,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
-            unsafe { handle_drop_files(wparam) };
+            unsafe { handle_drop_files(hwnd, wparam, true) };
             return LRESULT(0);
         }
         WM_INPUT => {
@@ -412,7 +426,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     match msg {
         WM_COPYDATA => return LRESULT(unsafe { super::detached::receive_dock(hwnd, wparam, lparam) } as isize),
         windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
-            unsafe { handle_drop_files(wparam) };
+            unsafe { handle_drop_files(hwnd, wparam, true) };
             return LRESULT(0);
         }
         WM_NCCALCSIZE if wparam.0 != 0 => return calc_size(hwnd, wparam, lparam),
