@@ -675,7 +675,8 @@ jobs:
               args+=(--features desktop)
             fi
           fi
-          cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
+          CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
           strip --strip-all target/release/remote-control
           BUILD
 
