@@ -525,6 +525,22 @@ impl Prefer {
 }
 
 impl PathSelector for Prefer {
+    // Public relays are signaling-only (lobby presence and desktop pause-window
+    // hole-punching); file connections have no pause window and evict them.
+    fn allows_backup_path(
+        &self,
+        alpn: Option<&[u8]>,
+        path: &iroh::endpoint::transports::FourTuple,
+    ) -> bool {
+        if alpn != Some(rc_proto::files::FILES_ALPN) {
+            return true;
+        }
+        match path.remote() {
+            Addr::Relay(url, _) => !(self.is_public)(&url),
+            _ => true,
+        }
+    }
+
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
         let now = Instant::now();
         let current = ctx.current();
@@ -625,6 +641,32 @@ impl PathSelector for Prefer {
 #[cfg(test)]
 mod tests {
     use super::{Candidate, Way, choose, live_direct_candidates};
+
+    #[test]
+    fn files_disallow_public_relay_backups_only() {
+        use iroh::endpoint::transports::{Addr, FourTuple, PathSelector};
+
+        fn is_public(url: &super::RelayUrl) -> bool {
+            url.host_str().is_some_and(|host| host == "public.test")
+        }
+
+        let selector = super::Prefer::new(is_public);
+        let endpoint = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let public = FourTuple::from_remote(Addr::Relay(
+            "https://public.test/".parse().unwrap(),
+            endpoint,
+        ));
+        let own = FourTuple::from_remote(Addr::Relay(
+            "https://self.test/".parse().unwrap(),
+            endpoint,
+        ));
+        let direct = FourTuple::from_remote(Addr::Ip("127.0.0.1:1".parse().unwrap()));
+
+        assert!(!selector.allows_backup_path(Some(rc_proto::files::FILES_ALPN), &public));
+        assert!(selector.allows_backup_path(Some(rc_proto::files::FILES_ALPN), &own));
+        assert!(selector.allows_backup_path(Some(rc_proto::files::FILES_ALPN), &direct));
+        assert!(selector.allows_backup_path(Some(rc_proto::proto::ALPN), &public));
+    }
 
     #[test]
     fn live_direct_candidates_filter_each_route_independently() {

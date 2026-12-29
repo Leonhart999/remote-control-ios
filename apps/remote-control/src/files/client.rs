@@ -104,50 +104,13 @@ pub(crate) async fn run<F>(
     watcher.abort();
 }
 
-fn dial_error(error: anyhow::Error) -> DialError {
-    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
-    if let Some(typed) = error.downcast_ref::<DialError>() {
-        return typed.clone();
-    }
-    let connection = error.chain().find_map(|cause| cause.downcast_ref::<ConnectionError>());
-    if let Some(ConnectionError::ApplicationClosed(close)) = connection {
-        let code = close.error_code.into_inner();
-        let message = file_close_message(code);
-        return if code == u64::from(crate::net::CLOSE_HANDOFF) {
-            DialError::Transient(message.into())
-        } else {
-            DialError::Fatal(message.into())
-        };
-    }
-    let message = format!("{error:#}");
-    if connection.is_some_and(|e| matches!(e, ConnectionError::TimedOut | ConnectionError::Reset))
-        || error.is::<tokio::time::error::Elapsed>()
-        || error.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionRefused |
-            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted |
-            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable))
-        || (connection.is_none() && error.downcast_ref::<ConnectError>().is_some_and(|e| !matches!(e,
-            ConnectError::Connecting { source: ConnectingError::HandshakeFailure { .. }, .. })))
-    {
-        DialError::Transient(message)
-    } else {
-        DialError::Fatal(message)
-    }
-}
-
 async fn connect_identified(dial: &Arc<Dial>, peer: EndpointId, text: bool) -> Result<FileLink, DialError> {
-    let link = (dial)(peer).await.map_err(dial_error)?;
+    let link = (dial)(peer).await.map_err(|e| rc_files::classify_dial_error(&e))?;
     if link.remote_id() != peer || link.alpn() != FILES_ALPN {
         return Err(DialError::Fatal("wrong file peer".into()));
     }
-    if let Err(e) = rc_net::net::wait_file_path_allowed(&link, rc_net::net::FILE_PATH_UPGRADE_GRACE).await {
-        if e.is::<iroh::endpoint::ConnectionError>() { return Err(dial_error(e)); }
-        link.close(crate::net::CLOSE_NO_DIRECT.into(), rc_net::net::FILE_PATH_ERR.as_bytes());
-        return Err(DialError::Fatal(rc_net::net::FILE_PATH_ERR.into()));
-    }
     let proof = if text { format!("text:{}", link.proof) } else { link.proof.clone() };
-    crate::net::send_file_identity(&link, &proof).await.map_err(|e|
-        dial_error(link.close_reason().map_or(e, Into::into)))?;
+    rc_files::admit_outbound(&link, &proof).await?;
     Ok(link)
 }
 
@@ -244,26 +207,9 @@ fn spawn_send_text(
         }
         .await;
         if let Err(e) = res {
-            (emit)(FileUiEvent::Error { message: text_send_error(&e) });
+            (emit)(FileUiEvent::Error { message: rc_files::format_text_error(&e) });
         }
     });
-}
-
-fn file_close_message(code: u64) -> &'static str {
-    if code == u64::from(crate::net::CLOSE_NO_DIRECT) {
-        rc_net::net::FILE_PATH_ERR
-    } else {
-        crate::net::close_text(u32::try_from(code).unwrap_or(u32::MAX))
-    }
-}
-
-fn text_send_error(error: &anyhow::Error) -> String {
-    match error.root_cause().downcast_ref::<iroh::endpoint::ConnectionError>() {
-        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
-            file_close_message(close.error_code.into_inner()).into()
-        }
-        _ => format!("{error:#}"),
-    }
 }
 
 #[cfg(test)]
@@ -438,10 +384,10 @@ mod tests {
             error_code: crate::net::CLOSE_DENIED.into(),
             reason: "text unavailable".into(),
         }));
-        assert_eq!(text_send_error(&denied), crate::net::close_text(crate::net::CLOSE_DENIED));
+        assert_eq!(rc_files::format_text_error(&denied), crate::i18n::tr("对方未接受文字", "The recipient did not accept the text."));
 
         let timeout = receipt_error(ConnectionError::TimedOut).context("text receipt");
-        assert_eq!(text_send_error(&timeout), format!("{timeout:#}"));
+        assert_eq!(rc_files::format_text_error(&timeout), format!("{timeout:#}"));
     }
 
     #[test]
@@ -450,13 +396,13 @@ mod tests {
         let closed = |code: u32| anyhow::Error::new(ReadExactError::from(ReadError::ConnectionLost(
             ConnectionError::ApplicationClosed(ApplicationClose { error_code: code.into(), reason: "closed".into() })
         ))).context("identify");
-        assert!(matches!(dial_error(closed(crate::net::CLOSE_LOCKED)),
+        assert!(matches!(rc_files::classify_dial_error(&closed(crate::net::CLOSE_LOCKED)),
             DialError::Fatal(msg) if msg == crate::net::close_text(crate::net::CLOSE_LOCKED)));
-        assert!(matches!(dial_error(closed(crate::net::CLOSE_NO_DIRECT)),
-            DialError::Fatal(msg) if msg == rc_net::net::FILE_PATH_ERR));
-        assert!(matches!(dial_error(closed(crate::net::CLOSE_HANDOFF)), DialError::Transient(_)));
-        assert!(matches!(dial_error(ConnectionError::TimedOut.into()), DialError::Transient(_)));
-        assert!(matches!(dial_error(anyhow::anyhow!("host-only mode")), DialError::Fatal(_)));
+        assert!(matches!(rc_files::classify_dial_error(&closed(crate::net::CLOSE_NO_DIRECT)),
+            DialError::Transient(msg) if msg == rc_net::net::FILE_PATH_ERR));
+        assert!(matches!(rc_files::classify_dial_error(&closed(crate::net::CLOSE_HANDOFF)), DialError::Transient(_)));
+        assert!(matches!(rc_files::classify_dial_error(&ConnectionError::TimedOut.into()), DialError::Transient(_)));
+        assert!(matches!(rc_files::classify_dial_error(&anyhow::anyhow!("host-only mode")), DialError::Fatal(_)));
     }
 
     async fn text_loopback() -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
@@ -554,7 +500,7 @@ mod tests {
         let Some(FileUiEvent::Error { message }) = timeout(Duration::from_secs(5), inbox.recv()).await? else {
             anyhow::bail!("expected a text-send error");
         };
-        assert_eq!(message, crate::net::close_text(crate::net::CLOSE_DENIED));
+        assert_eq!(message, crate::i18n::tr("对方未接受文字", "The recipient did not accept the text."));
         a.close().await;
         b.close().await;
         Ok(())

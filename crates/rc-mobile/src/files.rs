@@ -9,7 +9,6 @@ use rc_files::{
     Direction, Phase, RecvOutcome, RecvTracker, TransferJobSnapshot, collect_sources,
     format_progress_line, recv_batch, send_batch, send_text,
 };
-use rc_net::net::FILE_PATH_ERR;
 use rc_proto::files::{FILES_ALPN, validate_text};
 use rc_proto::i18n::{is_english, tr, tr_for};
 use serde::Serialize;
@@ -356,7 +355,7 @@ impl Engine {
                     }.await;
                     let message = match result {
                         Ok(()) => tr("已发送文字", "Text sent").to_owned(),
-                        Err(e) => format!("{}: {}", tr("文字未发送", "Text not sent"), text_send_error(&e)),
+                        Err(e) => format!("{}: {}", tr("文字未发送", "Text not sent"), rc_files::format_text_error(&e)),
                     };
                     inner.cb.on_notice(0, &message);
                 });
@@ -367,71 +366,6 @@ impl Engine {
                 self.inner.file_manager.retry_job(&self.inner, self.rt.handle(), &parse_job_id(&value)?)
             }
         }
-    }
-}
-
-fn text_send_error(error: &anyhow::Error) -> String {
-    if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
-        error.root_cause().downcast_ref::<iroh::endpoint::ConnectionError>()
-    {
-        return match u32::try_from(close.error_code.into_inner()).ok() {
-            Some(rc_proto::proto::CLOSE_NO_DIRECT) => FILE_PATH_ERR.to_owned(),
-            Some(rc_proto::proto::CLOSE_DENIED) => tr("对方未接受文字", "The recipient did not accept the text.").to_owned(),
-            Some(rc_proto::proto::CLOSE_LOCKED) => tr("对方锁屏了", "Remote PC is locked").to_owned(),
-            _ => tr("对方已关闭连接", "The recipient closed the connection").to_owned(),
-        };
-    }
-    format!("{error:#}")
-}
-
-// Only retry an actual loss of reachability or local endpoint rebuild. A peer
-// refusal, identity failure, or local policy decision is not transient.
-fn classify_file_dial_error(error: &anyhow::Error) -> rc_files::DialError {
-    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
-    if let Some(typed) = error.downcast_ref::<rc_files::DialError>() {
-        return typed.clone();
-    }
-    let connection = error.chain().find_map(|cause| cause.downcast_ref::<ConnectionError>());
-    if let Some(ConnectionError::ApplicationClosed(close)) = connection {
-        return match u32::try_from(close.error_code.into_inner()).ok() {
-            Some(rc_proto::proto::CLOSE_HANDOFF) => {
-                rc_files::DialError::Transient(tr("对方正在切换连接", "Remote peer is handing off").to_owned())
-            }
-            Some(rc_proto::proto::CLOSE_NO_DIRECT) => rc_files::DialError::Fatal(FILE_PATH_ERR.to_owned()),
-            Some(rc_proto::proto::CLOSE_DENIED) => {
-                rc_files::DialError::Fatal(tr("对方未接受文件传输", "The recipient declined the file transfer").to_owned())
-            }
-            Some(rc_proto::proto::CLOSE_LOCKED) => {
-                rc_files::DialError::Fatal(tr("对方锁屏了", "Remote PC is locked").to_owned())
-            }
-            Some(rc_proto::proto::CLOSE_DISCONNECTED) => {
-                rc_files::DialError::Fatal(tr("对方已断开连接", "Remote peer disconnected").to_owned())
-            }
-            _ => rc_files::DialError::Fatal(tr("对方已关闭连接", "The recipient closed the connection").to_owned()),
-        };
-    }
-    let message = format!("{error:#}");
-    if connection.is_some_and(|e| matches!(e, ConnectionError::Reset | ConnectionError::TimedOut | ConnectionError::LocallyClosed))
-        || error.chain().any(|cause| {
-            cause.is::<tokio::time::error::Elapsed>()
-                || cause.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::NetworkUnreachable
-                        | std::io::ErrorKind::HostUnreachable
-                ))
-        })
-        || (connection.is_none() && error.downcast_ref::<ConnectError>().is_some_and(|e| !matches!(
-            e,
-            ConnectError::Connecting { source: ConnectingError::HandshakeFailure { .. }, .. }
-        )))
-    {
-        rc_files::DialError::Transient(message)
-    } else {
-        rc_files::DialError::Fatal(message)
     }
 }
 
@@ -464,15 +398,7 @@ async fn dial_file_peer(inner: &Arc<Inner>, peer: EndpointId, text: bool) -> Res
         ).into()),
     };
     ensure!(conn.remote_id() == peer, tr("设备身份不符", "file peer mismatch"));
-    if let Err(e) = rc_net::net::wait_file_path_allowed(&conn, rc_net::net::FILE_PATH_UPGRADE_GRACE).await {
-        if conn.close_reason().is_none() {
-            conn.close(rc_proto::proto::CLOSE_NO_DIRECT.into(), b"public-relay");
-        }
-        return Err(e);
-    }
-    rc_net::net::send_file_identity(&conn, if text { "text:" } else { "" })
-        .await
-        .map_err(|e| conn.close_reason().map_or(e, Into::into))?;
+    rc_files::admit_outbound(&conn, if text { "text:" } else { "" }).await?;
     Ok(conn)
 }
 
@@ -500,7 +426,7 @@ async fn peer_send_worker(inner: Arc<Inner>, peer: EndpointId, mut rx: mpsc::Unb
                 async move {
                     dial_file_peer(&dial_inner, peer, false)
                         .await
-                        .map_err(|e| classify_file_dial_error(&e))
+                        .map_err(|e| rc_files::classify_dial_error(&e))
                 }
             },
             peer.to_string(),
@@ -531,14 +457,10 @@ fn mark_failed(inner: &Inner, job_id: &str, can_retry: bool, err: String) {
 }
 
 pub(super) async fn serve_incoming(inner: Arc<Inner>, conn: Connection) {
-    if rc_net::net::wait_file_path_allowed(&conn, rc_net::net::FILE_PATH_UPGRADE_GRACE).await.is_err() {
+    let Ok(proof) = rc_files::admit_inbound(&conn).await else {
         if conn.close_reason().is_none() {
-            conn.close(rc_proto::proto::CLOSE_NO_DIRECT.into(), b"public-relay");
+            conn.close(rc_proto::proto::CLOSE_NOT_MET.into(), b"invalid file identity");
         }
-        return;
-    }
-    let Ok(proof) = rc_net::net::read_file_identity(&conn).await else {
-        conn.close(rc_proto::proto::CLOSE_NOT_MET.into(), b"invalid file identity");
         return;
     };
     let identity = proof.strip_prefix("text:").unwrap_or(&proof);
@@ -604,6 +526,7 @@ mod tests {
     use super::super::PeerState;
     use super::*;
     use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+    use rc_net::net::FILE_PATH_ERR;
     use tokio::time::timeout;
 
     async fn until(
@@ -629,16 +552,23 @@ mod tests {
     #[test]
     fn policy_refusals_are_not_network_outages() {
         use iroh::endpoint::{ApplicationClose, ConnectionError};
-        for code in [rc_proto::proto::CLOSE_DENIED, rc_proto::proto::CLOSE_NO_DIRECT, rc_proto::proto::CLOSE_NOT_MET] {
+        use rc_files::{DialError, classify_dial_error};
+        use rc_proto::proto::{CLOSE_DENIED, CLOSE_HANDOFF, CLOSE_NOT_MET, CLOSE_NO_DIRECT};
+
+        let classify_close = |code: u32| {
             let close = ApplicationClose { error_code: code.into(), reason: Default::default() };
-            assert!(matches!(classify_file_dial_error(&ConnectionError::ApplicationClosed(close).into()), rc_files::DialError::Fatal(_)));
+            classify_dial_error(&ConnectionError::ApplicationClosed(close).into())
+        };
+        for code in [CLOSE_DENIED, CLOSE_NOT_MET] {
+            assert!(matches!(classify_close(code), DialError::Fatal(_)));
         }
-        let handoff = ApplicationClose { error_code: rc_proto::proto::CLOSE_HANDOFF.into(), reason: Default::default() };
-        assert!(matches!(classify_file_dial_error(&ConnectionError::ApplicationClosed(handoff).into()), rc_files::DialError::Transient(_)));
-        assert!(matches!(classify_file_dial_error(&anyhow::anyhow!(FILE_PATH_ERR)), rc_files::DialError::Fatal(_)));
-        assert!(matches!(classify_file_dial_error(&ConnectionError::Reset.into()), rc_files::DialError::Transient(_)));
-        assert!(matches!(classify_file_dial_error(&ConnectionError::TimedOut.into()), rc_files::DialError::Transient(_)));
-        assert!(matches!(classify_file_dial_error(&ConnectionError::LocallyClosed.into()), rc_files::DialError::Transient(_)));
+        for code in [CLOSE_NO_DIRECT, CLOSE_HANDOFF] {
+            assert!(matches!(classify_close(code), DialError::Transient(_)));
+        }
+        assert!(matches!(classify_dial_error(&anyhow::anyhow!(FILE_PATH_ERR)), DialError::Transient(_)));
+        for error in [ConnectionError::Reset, ConnectionError::TimedOut, ConnectionError::LocallyClosed] {
+            assert!(matches!(classify_dial_error(&error.into()), DialError::Transient(_)));
+        }
     }
 
 

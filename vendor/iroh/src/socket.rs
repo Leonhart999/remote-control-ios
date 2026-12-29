@@ -137,6 +137,14 @@ pub(crate) fn set_fast_failover_alpns(alpns: Vec<Vec<u8>>) {
     *FAST_FAILOVER_ALPNS.write().unwrap_or_else(|e| e.into_inner()) = alpns;
 }
 
+/// ALPNs whose connections keep the relay UDP fast path alive, independent of fast
+/// direct-path failover.
+static UDP_RELAY_ALPNS: std::sync::RwLock<Vec<Vec<u8>>> = std::sync::RwLock::new(Vec::new());
+
+pub(crate) fn set_udp_relay_alpns(alpns: Vec<Vec<u8>>) {
+    *UDP_RELAY_ALPNS.write().unwrap_or_else(|e| e.into_inner()) = alpns;
+}
+
 /// remote-control patch: how many fast-failover connections (sessions) are open in this
 /// process. While none is, the relay UDP data channel keeps no 1 s keepalive
 /// (`relay::actor::UdpFastPath`).
@@ -179,6 +187,15 @@ pub(crate) fn fast_conns_open() -> bool {
 pub(crate) fn is_fast_failover_alpn(alpn: Option<&[u8]>) -> bool {
     let Some(alpn) = alpn else { return false };
     FAST_FAILOVER_ALPNS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| a == alpn)
+}
+
+pub(crate) fn is_udp_relay_alpn(alpn: Option<&[u8]>) -> bool {
+    let Some(alpn) = alpn else { return false };
+    UDP_RELAY_ALPNS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()

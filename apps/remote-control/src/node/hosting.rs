@@ -762,12 +762,11 @@ async fn accept_text(_: &Shared, _: &Connection, _: EndpointId, _: String) -> Re
 #[derive(Debug, PartialEq)]
 enum FileIntent { Upload, Text }
 
-async fn file_device(conn: &Connection) -> Result<(EndpointId, FileIntent)> {
-    let proof = net::read_file_identity(conn).await?;
+fn file_device(conn: &Connection, proof: &str) -> Result<(EndpointId, FileIntent)> {
     let (identity, intent) = if let Some(s) = proof.strip_prefix("text:") {
         (s, FileIntent::Text)
     } else {
-        (proof.as_str(), FileIntent::Upload)
+        (proof, FileIntent::Upload)
     };
     Ok((ident::identify(conn.remote_id(), identity)?, intent))
 }
@@ -798,13 +797,16 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         log!("file connection from {} closed (code {code}): {reason}", peer.fmt_short());
         conn.close(code.into(), reason.as_bytes());
     };
-    if let Err(e) = rc_net::net::wait_file_path_allowed(&conn, rc_net::net::FILE_PATH_UPGRADE_GRACE).await {
-        if !e.is::<iroh::endpoint::ConnectionError>() {
-            reject(conn.remote_id(), net::CLOSE_NO_DIRECT, rc_net::net::FILE_PATH_ERR);
+    let proof = match rc_files::admit_inbound(&conn).await {
+        Ok(proof) => proof,
+        Err(_) => {
+            if conn.close_reason().is_none() {
+                reject(conn.remote_id(), net::CLOSE_NOT_MET, "invalid file identity");
+            }
+            return;
         }
-        return;
-    }
-    let (peer, intent) = match file_device(&conn).await {
+    };
+    let (peer, intent) = match file_device(&conn, &proof) {
         Ok(peer) => peer,
         Err(_) => return reject(conn.remote_id(), net::CLOSE_NOT_MET, "invalid file identity"),
     };
@@ -919,7 +921,8 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
         });
         let (out, incoming) = (out?, incoming?);
         net::send_file_identity(&out, &proof).await?;
-        assert_eq!(file_device(&incoming).await.ok(), expected.map(|id| (id, FileIntent::Upload)));
+        let received = net::read_file_identity(&incoming).await?;
+        assert_eq!(file_device(&incoming, &received).ok(), expected.map(|id| (id, FileIntent::Upload)));
         out.close(0u32.into(), b"test complete");
     }
     client.close().await;

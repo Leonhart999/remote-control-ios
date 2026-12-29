@@ -4862,7 +4862,6 @@ name = "rc-files"
 version = "1.5.6"
 dependencies = [
  "anyhow",
- "futures-util",
  "iroh",
  "rc-net",
  "rc-proto",

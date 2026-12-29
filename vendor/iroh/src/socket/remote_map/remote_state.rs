@@ -36,7 +36,7 @@ use crate::{
     endpoint::DirectAddr,
     socket::{
         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT, is_fast_failover_alpn,
-        remote_map::remote_state::path_watcher::PathStateSender,
+        is_udp_relay_alpn, remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
 };
@@ -501,7 +501,9 @@ impl RemoteStateActor {
         update_qnt_candidates(&conn, &local_addrs);
 
         // Store the connection
-        let fast = is_fast_failover_alpn(alpn_of(&conn).as_deref());
+        let alpn = alpn_of(&conn);
+        let fast = is_fast_failover_alpn(alpn.as_deref());
+        let udp_fast = fast || is_udp_relay_alpn(alpn.as_deref());
         let is_client = conn.side().is_client();
         let conn_state = self
             .connections
@@ -509,13 +511,14 @@ impl RemoteStateActor {
             .insert_entry(ConnectionState {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
+                alpn,
                 paths: Default::default(),
                 closing_paths: Default::default(),
                 has_been_direct: false,
                 heard: Default::default(),
                 fast_failover: fast,
                 is_client,
-                _fast_guard: fast.then(crate::socket::FastConnGuard::new),
+                _fast_guard: udp_fast.then(crate::socket::FastConnGuard::new),
             })
             .into_mut();
 
@@ -985,15 +988,36 @@ impl RemoteStateActor {
                 continue;
             };
             let is_client = conn.side().is_client();
-            let effective = if !is_client && !conn_state.paths.values().any(|ft| ft == &selected) {
-                // Peer-level `selected` is absent on this server connection (e.g. a sibling
-                // connection uses a different path); pick the best non-closing path on this
-                // connection so it never stays with every path in Backup and no selected path.
+            let allows_selected = self
+                .state
+                .path_selector
+                .allows_backup_path(conn_state.alpn.as_deref(), &selected);
+            let selected_open = conn_state.paths.iter().any(|(path_id, path)| {
+                path == &selected && !conn_state.closing_paths.contains(path_id)
+            });
+            if !selected_open {
+                self.state
+                    .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
+            }
+
+            // A selected path from a sibling connection may be unavailable here, or may
+            // be forbidden for this ALPN. Pick this connection's best non-closing path.
+            let effective = if !allows_selected || !selected_open {
                 let Some(fallback) = conn_state
                     .paths
                     .iter()
                     .filter(|(pid, _)| !conn_state.closing_paths.contains(pid))
-                    .min_by_key(|(pid, ft)| (ft.is_relay(), conn.path_stats(**pid).map(|s| s.rtt), **pid))
+                    .min_by_key(|(pid, ft)| {
+                        (
+                            !self
+                                .state
+                                .path_selector
+                                .allows_backup_path(conn_state.alpn.as_deref(), ft),
+                            ft.is_relay(),
+                            conn.path_stats(**pid).map(|s| s.rtt),
+                            **pid,
+                        )
+                    })
                     .map(|(_, ft)| ft.clone())
                 else {
                     continue;
@@ -1002,10 +1026,17 @@ impl RemoteStateActor {
             } else {
                 selected.clone()
             };
-
-            // Open path if it doesn't exist yet.
-            self.state
-                .open_path_on_conn(*conn_id, conn_state, &conn, &effective);
+            let allows_effective = self
+                .state
+                .path_selector
+                .allows_backup_path(conn_state.alpn.as_deref(), &effective);
+            if let Some((path_id, _)) = conn_state.paths.iter().find(|(path_id, path)| {
+                *path == &effective && !conn_state.closing_paths.contains(path_id)
+            }) && let Some(path) = conn.path(*path_id)
+                && let Err(error) = path.set_status(PathStatus::Available)
+            {
+                warn!(?error, network_path = ?effective, "set_status failed");
+            }
 
             // remote-control patch (see PATCHES.md): pick the single live (non-closing)
             // IP path to keep before closing redundant IP paths. Otherwise closing paths
@@ -1032,15 +1063,28 @@ impl RemoteStateActor {
                     continue;
                 };
 
-                // Closes redundant IP paths so that at most one remains per connection.
-                //
-                // Relay and custom paths are kept open. Only the client closes paths,
-                // to avoid the client and server independently closing different paths
-                // and racing to abandon the last one.
-                if is_client
+                // Closes redundant IP paths so that at most one remains per connection,
+                // and evicts disallowed backup paths once an allowed path is active.
+                // Only the client closes paths, to avoid the client and server
+                // independently closing different paths and racing to abandon the last one.
+                let close_reason = if is_client
                     && should_close_ip_path(*path_id, path_fourtuple, &effective, keep_ip_id)
                 {
-                    trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
+                    Some("closing direct path")
+                } else if is_client
+                    && allows_effective
+                    && path_fourtuple != &effective
+                    && !self
+                        .state
+                        .path_selector
+                        .allows_backup_path(conn_state.alpn.as_deref(), path_fourtuple)
+                {
+                    Some("closing disallowed backup path")
+                } else {
+                    None
+                };
+                if let Some(reason) = close_reason {
+                    trace!(?path_fourtuple, %conn_id, %path_id, "{reason}");
                     match path.close() {
                         Err(noq_proto::ClosePathError::MultipathNotNegotiated) => {
                             error!("multipath not negotiated");
@@ -1048,11 +1092,7 @@ impl RemoteStateActor {
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
                             error!("could not close last open path");
                         }
-                        Err(noq_proto::ClosePathError::ClosedPath) => {
-                            // We already closed this.
-                            closing_paths.insert(*path_id);
-                        }
-                        Ok(()) => {
+                        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
                             closing_paths.insert(*path_id);
                         }
                     }
@@ -1458,6 +1498,9 @@ impl State {
         if conn.side().is_server() {
             return;
         }
+        if !self.path_selector.allows_backup_path(conn_state.alpn.as_deref(), open_4tuple) {
+            return;
+        }
         // Already open on this connection; nothing to do.
         if conn_state.paths.values().any(|a| a == open_4tuple) {
             return;
@@ -1752,6 +1795,8 @@ struct ConnectionState {
     ///
     /// [`Connection`]: crate::endpoint::Connection
     path_state: PathStateSender,
+    /// The ALPN negotiated by this connection.
+    alpn: Option<Vec<u8>>,
     /// The open paths that exist on this connection.
     ///
     /// This might be lagging from the connection state inside noq itself as this can only
@@ -2119,6 +2164,15 @@ impl<'a> PathSelectionData<'a> {
 /// Most users do not need to provide their own selector.
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub trait PathSelector: Send + Sync + std::fmt::Debug + 'static {
+    /// Whether this path may be used as a backup for a connection with `alpn`.
+    fn allows_backup_path(
+        &self,
+        _alpn: Option<&[u8]>,
+        _path: &transports::FourTuple,
+    ) -> bool {
+        true
+    }
+
     /// Pick the selected path to carry application data among the currently
     /// open network paths to the remote endpoint.
     ///

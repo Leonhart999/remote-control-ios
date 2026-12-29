@@ -324,6 +324,9 @@ impl Link {
                         addrs.retain(|old| *old != addr);
                         addrs.insert(0, addr);
                     }
+                    if sh.quit.load(Ordering::Acquire) {
+                        return Err(rc_files::DialError::Fatal("viewer closed".into()).into());
+                    }
                     let outcome = net::connect_with_fallback(
                         &active_ep.outbound.endpoint,
                         id,
@@ -335,20 +338,12 @@ impl Link {
                         || None,
                     )
                     .await;
+                    if sh.quit.load(Ordering::Acquire) {
+                        return Err(rc_files::DialError::Fatal("viewer closed".into()).into());
+                    }
                     let conn = match outcome.result {
                         net::DialResult::Connected(c) => c,
-                        net::DialResult::Failed(e) => {
-                            let err: anyhow::Error = e.into();
-                            if !sh.quit.load(Ordering::Acquire)
-                                && err.chain().any(|c| matches!(
-                                    c.downcast_ref::<iroh::endpoint::ConnectionError>(),
-                                    Some(iroh::endpoint::ConnectionError::LocallyClosed)
-                                ))
-                            {
-                                return Err(rc_files::DialError::Transient(format!("{err:#}")).into());
-                            }
-                            return Err(err);
-                        }
+                        net::DialResult::Failed(e) => return Err(e.into()),
                         net::DialResult::TimedOut => {
                             return Err(rc_files::DialError::Transient("file connection timed out".into()).into());
                         }

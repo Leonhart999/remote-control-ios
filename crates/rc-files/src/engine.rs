@@ -3,7 +3,8 @@ use crate::{
     paths::{SourceEntry, batch_title, join_validated, part_path, unique_target_path},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use rc_proto::{i18n::tr, proto::*};
 use rc_proto::files::{
     CHUNK_SIZE, DONE_OFFSET, Entry, MAX_ENTRIES, MAX_MSG, WireMsg, decode_msg, encode_msg,
     validate_relative_path, validate_text,
@@ -23,18 +24,6 @@ const ACK_INTERVAL: Duration = Duration::from_millis(250);
 use rc_net::net::FILE_PATH_ERR as PATH_ERR;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
 const PEER_REASON_TIMEOUT: Duration = Duration::from_millis(500);
-
-async fn path_disallowed(conn: &Connection) {
-    use futures_util::StreamExt;
-    let mut paths = conn.paths_stream();
-    while paths.next().await.is_some() {
-        if !rc_net::net::is_file_path_allowed(conn) && conn.close_reason().is_none() {
-            return;
-        }
-    }
-    // Once closed, let stream I/O deliver buffered replies or the actual close code.
-    std::future::pending().await
-}
 const CANCEL_STREAM_CODE: u32 = u32::from_be_bytes(*b"RCCN");
 
 /// In-memory publication receipts for interrupted receives.
@@ -122,7 +111,6 @@ async fn read_msg_or_cancel(recv: &mut RecvStream) -> Result<WireMsg> {
 
 pub async fn send_text(conn: &Connection, text: &str) -> Result<()> {
     validate_text(text)?;
-    ensure!(rc_net::net::is_file_path_allowed(conn), "{PATH_ERR}");
     let (mut send, mut recv) = conn.open_bi().await?;
     write_msg(&mut send, &WireMsg::TextPush { text: text.to_owned() }).await?;
     let _ = send.finish();
@@ -134,7 +122,7 @@ pub async fn send_text(conn: &Connection, text: &str) -> Result<()> {
 }
 
 /// Sends a batch of files/folders with automatic disconnect-resume (`Reconnecting`).
-/// Never uses public relays; fails immediately on `PathKind::Public` or `cancel`.
+/// Losing the allowed path ends this connection; only a previously accepted batch may redial.
 pub async fn send_batch<D, DFut, F>(
     mut dial: D,
     peer_id: String,
@@ -233,6 +221,100 @@ impl std::fmt::Display for DialError {
 
 impl std::error::Error for DialError {}
 
+/// Apply the admission grace before either endpoint opens the identity stream.
+async fn wait_admission(conn: &Connection) -> Result<()> {
+    if let Err(error) = rc_net::net::wait_file_path_allowed(conn, rc_net::net::FILE_PATH_UPGRADE_GRACE).await {
+        if let Some(reason) = conn.close_reason() { return Err(reason.into()); }
+        conn.close(CLOSE_NO_DIRECT.into(), PATH_ERR.as_bytes());
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub async fn admit_outbound(conn: &Connection, proof: &str) -> Result<(), DialError> {
+    wait_admission(conn).await.map_err(|e| classify_dial_error(&e))?;
+    rc_net::net::send_file_identity(conn, proof).await.map_err(|e|
+        classify_dial_error(&conn.close_reason().map_or(e, Into::into)))
+}
+
+pub async fn admit_inbound(conn: &Connection) -> Result<String> {
+    wait_admission(conn).await?;
+    rc_net::net::read_file_identity(conn).await
+}
+
+fn close_code_message(code: u64) -> String {
+    match u32::try_from(code).ok() {
+        Some(CLOSE_NOT_MET) => tr("对方尚未识别此设备", "Remote peer does not recognize this device"),
+        Some(CLOSE_BUSY) => tr("对方正忙或正在等待确认", "Remote peer is busy or awaiting confirmation"),
+        Some(CLOSE_SHUTDOWN) => tr("对方正在关机或重启", "Remote PC is restarting or shutting down"),
+        Some(CLOSE_STOPPED) => tr("对方的远控程序已关闭", "Remote peer closed the app"),
+        Some(CLOSE_DENIED) => tr("对方拒绝了", "Connection was denied"),
+        Some(CLOSE_NO_ANSWER) => tr("对方没有确认", "No response on remote PC"),
+        Some(CLOSE_LOCKED) => tr("对方锁屏了", "Remote PC is locked"),
+        Some(CLOSE_NO_DIRECT) => PATH_ERR,
+        Some(CLOSE_DISCONNECTED) => tr("对方已断开连接", "Disconnected by remote PC"),
+        Some(CLOSE_HANDOFF) => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
+        Some(CLOSE_DISPLAY_UNAVAILABLE) => tr("目标显示器不可用", "Target display unavailable"),
+        Some(CLOSE_CAPTURE_FAILED) => tr("对方无法采集画面", "Remote capture failed"),
+        Some(CLOSE_TAKEN_OVER) => tr("会话已由另一台设备接管", "Session taken over by another device"),
+        Some(CLOSE_USER_EXIT) => tr("对方已退出会话", "Remote peer left the session"),
+        Some(CLOSE_PRIVACY_REBIND) => tr("对方正在切换隐私显示器", "Remote peer is switching privacy displays"),
+        Some(CLOSE_LAYOUT_BUSY) => tr("对方正在切换显示布局", "Remote peer is switching display layouts"),
+        Some(CLOSE_REPLACED) => tr("连接已被新会话替换", "Connection replaced by a new session"),
+        _ => return format!("{} ({code})", tr("对方已关闭文件连接", "Remote peer closed the file connection")),
+    }.into()
+}
+
+fn app_code(error: &ConnectionError) -> Option<u64> {
+    match error {
+        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        _ => None,
+    }
+}
+
+fn classify_close(code: u64) -> DialError {
+    let message = close_code_message(code);
+    match u32::try_from(code).ok() {
+        Some(CLOSE_HANDOFF | CLOSE_NO_DIRECT) => DialError::Transient(message),
+        _ => DialError::Fatal(message),
+    }
+}
+
+pub fn classify_dial_error(error: &anyhow::Error) -> DialError {
+    use iroh::endpoint::{ConnectError, ConnectingError};
+    use std::io::ErrorKind::*;
+
+    if let Some(typed) = error.downcast_ref::<DialError>() { return typed.clone(); }
+    let connection = error.chain().find_map(|e| e.downcast_ref::<ConnectionError>());
+    if let Some(code) = connection.and_then(app_code) { return classify_close(code); }
+    let message = format!("{error:#}");
+    let connect = error.chain().find_map(|e| e.downcast_ref::<ConnectError>());
+    if matches!(connect, Some(ConnectError::Connecting { source: ConnectingError::HandshakeFailure { .. }, .. })) {
+        return DialError::Fatal(message);
+    }
+    if error.root_cause().to_string() == PATH_ERR { return DialError::Transient(PATH_ERR.into()); }
+    if matches!(connection, Some(ConnectionError::LocallyClosed | ConnectionError::Reset |
+            ConnectionError::TimedOut | ConnectionError::TransportError(_)))
+        || connect.is_some()
+        || error.chain().any(|e| e.is::<tokio::time::error::Elapsed>() ||
+            e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), TimedOut |
+                ConnectionRefused | ConnectionReset | ConnectionAborted | NetworkUnreachable | HostUnreachable)))
+    {
+        DialError::Transient(message)
+    } else {
+        DialError::Fatal(message)
+    }
+}
+
+pub fn format_text_error(error: &anyhow::Error) -> String {
+    match error.chain().filter_map(|e| e.downcast_ref::<ConnectionError>()).find_map(app_code) {
+        Some(code) if code == u64::from(CLOSE_DENIED) =>
+            tr("对方未接受文字", "The recipient did not accept the text.").into(),
+        Some(code) => close_code_message(code),
+        None => format!("{error:#}"),
+    }
+}
+
 #[derive(Default)]
 struct RetryState {
     accepted: bool,
@@ -259,43 +341,21 @@ enum SendErr {
 }
 
 fn classify_conn_error(conn: &Connection, err: anyhow::Error) -> SendErr {
-    use iroh::endpoint::ConnectionError;
-    use rc_proto::proto::*;
-
-    let app_code = |e: &ConnectionError| match e {
-        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
-        _ => None,
-    };
     let code = err.chain().filter_map(|e| e.downcast_ref::<ConnectionError>()).find_map(app_code)
         .or_else(|| conn.close_reason().as_ref().and_then(app_code));
-    let Some(raw) = code else {
-        use iroh::endpoint::{ClosedStream, ReadExactError, WriteError};
-        if err.chain().any(|e| e.is::<ConnectionError>() || e.is::<ReadExactError>() || e.is::<WriteError>() || e.is::<ClosedStream>()) {
-            return SendErr::Network(format!("文件连接已中断：{err:#}"));
-        }
-        return SendErr::Fatal(format!("无效的文件传输消息：{err:#}"));
-    };
-    let msg = match u32::try_from(raw).ok() {
-        Some(CLOSE_HANDOFF) => return SendErr::Network("对方正在切换后台服务".into()),
-        Some(CLOSE_USER_EXIT) => return SendErr::Cancelled,
-        Some(CLOSE_NOT_MET) => "对方尚未识别此设备",
-        Some(CLOSE_BUSY) => "对方正忙或正在等待确认",
-        Some(CLOSE_SHUTDOWN) => "对方正在关机或重启",
-        Some(CLOSE_STOPPED) => "对方的远控程序已关闭",
-        Some(CLOSE_DENIED) => "对方拒绝了文件传输",
-        Some(CLOSE_NO_ANSWER) => "对方未确认文件传输请求",
-        Some(CLOSE_LOCKED) => "对方已锁屏，无法传输文件",
-        Some(CLOSE_NO_DIRECT) => PATH_ERR,
-        Some(CLOSE_DISCONNECTED) => "对方已主动断开连接",
-        Some(CLOSE_DISPLAY_UNAVAILABLE) => "对方显示器不可用",
-        Some(CLOSE_CAPTURE_FAILED) => "对方的屏幕采集已停止",
-        Some(CLOSE_TAKEN_OVER) => "会话已由另一台设备接管",
-        Some(CLOSE_PRIVACY_REBIND) => "对方正在切换隐私显示器",
-        Some(CLOSE_LAYOUT_BUSY) => "对方正在切换显示布局",
-        Some(CLOSE_REPLACED) => "连接已被新会话替换",
-        _ => return SendErr::Fatal(format!("对方已关闭文件连接（代码 {raw}）")),
-    };
-    SendErr::Fatal(msg.into())
+    if let Some(code) = code {
+        if code == u64::from(CLOSE_USER_EXIT) { return SendErr::Cancelled; }
+        return match classify_close(code) {
+            DialError::Fatal(msg) => SendErr::Fatal(msg),
+            DialError::Transient(msg) => SendErr::Network(msg),
+        };
+    }
+    use iroh::endpoint::{ClosedStream, ReadExactError, WriteError};
+    if err.chain().any(|e| e.is::<ConnectionError>() || e.is::<ReadExactError>() || e.is::<WriteError>() || e.is::<ClosedStream>()) {
+        SendErr::Network(format!("文件连接已中断：{err:#}"))
+    } else {
+        SendErr::Fatal(format!("无效的文件传输消息：{err:#}"))
+    }
 }
 
 async fn send_once<F>(
@@ -313,17 +373,11 @@ where
     F: FnMut(TransferJobSnapshot),
 {
     let network = |e| classify_conn_error(conn, e);
-    let check_path = || {
-        if let Some(e) = conn.close_reason() { return Err(network(e.into())); }
-        if !rc_net::net::is_file_path_allowed(conn) { return Err(SendErr::Fatal(PATH_ERR.into())); }
-        Ok(())
-    };
-    check_path()?;
+    if let Some(e) = conn.close_reason() { return Err(network(e.into())); }
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let (mut send, mut recv) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(SendErr::Cancelled),
-        _ = path_disallowed(conn) => return Err(SendErr::Fatal(PATH_ERR.into())),
         result = tokio::time::timeout_at(deadline, conn.open_bi()) => {
             result
                 .map_err(|_| SendErr::Network("等待文件传输确认超时".into()))?
@@ -332,15 +386,12 @@ where
     };
     let header = encode_msg(&WireMsg::BatchHeader { batch_id, entries: entries.to_vec() })
         .map_err(|e| SendErr::Fatal(e.to_string()))?;
-    enum HandshakeStep<T> {
-        Done(T),
-        Cancelled,
-        PathDisallowed,
-    }
-    let step = tokio::select! {
+    let offsets = tokio::select! {
         biased;
-        _ = cancel.cancelled() => HandshakeStep::Cancelled,
-        _ = path_disallowed(conn) => HandshakeStep::PathDisallowed,
+        _ = cancel.cancelled() => {
+            let _ = send.reset(CANCEL_STREAM_CODE.into());
+            return Err(SendErr::Cancelled);
+        }
         result = tokio::time::timeout_at(deadline, async {
             if let Err(e) = send.write_all(&header).await {
                 let err = network(e.into());
@@ -362,20 +413,7 @@ where
                 WireMsg::Error { message } => Err(SendErr::Fatal(message)),
                 _ => Err(SendErr::Fatal("无效的文件续传应答".into())),
             }
-        }) => HandshakeStep::Done(result),
-    };
-    let offsets = match step {
-        HandshakeStep::Cancelled => {
-            let _ = send.reset(CANCEL_STREAM_CODE.into());
-            return Err(SendErr::Cancelled);
-        }
-        HandshakeStep::PathDisallowed => {
-            let _ = send.reset(rc_proto::proto::CLOSE_NO_DIRECT.into());
-            return Err(SendErr::Fatal(PATH_ERR.into()));
-        }
-        HandshakeStep::Done(result) => {
-            result.map_err(|_| SendErr::Network("等待文件传输确认超时".into()))??
-        }
+        }) => result.map_err(|_| SendErr::Network("等待文件传输确认超时".into()))??,
     };
 
     retry.accepted = true;
@@ -431,14 +469,7 @@ where
                 let n = file.read(&mut buf[..want]).await
                     .map_err(|e| SendErr::Fatal(format!("read {}: {e}", path.display())))?;
                 if n == 0 { return Err(SendErr::Fatal(format!("source file shrank: {}", src.entry.relative))); }
-                let mut written = 0;
-                while written < n {
-                    if let Err(err) = check_path() {
-                        let _ = send.reset(rc_proto::proto::CLOSE_NO_DIRECT.into());
-                        return Err(err);
-                    }
-                    written += send.write(&buf[written..n]).await.map_err(|e| network(e.into()))?;
-                }
+                send.write_all(&buf[..n]).await.map_err(|e| network(e.into()))?;
                 remaining -= n as u64;
             }
         }
@@ -470,10 +501,6 @@ where
             let _ = send.reset(CANCEL_STREAM_CODE.into());
             let _ = tokio::time::timeout(PEER_REASON_TIMEOUT, &mut replies).await;
             Err(SendErr::Cancelled)
-        }
-        _ = path_disallowed(conn) => {
-            let _ = send.reset(rc_proto::proto::CLOSE_NO_DIRECT.into());
-            Err(SendErr::Fatal(PATH_ERR.into()))
         }
         result = exchange => result,
     }
@@ -591,13 +618,11 @@ async fn terminal_reply(send: &mut SendStream, msg: &WireMsg) {
 
 async fn recv_io<T>(
     cancel: &CancellationToken,
-    path: &mut (impl Future<Output = ()> + Unpin),
     io: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(ReceiveCancelled.into()),
-        _ = path => Err(anyhow!(PATH_ERR)),
         res = io => res,
     }
 }
@@ -615,20 +640,17 @@ where
     let check = || -> Result<()> {
         if cancel.is_cancelled() { return Err(ReceiveCancelled.into()); }
         if let Some(e) = conn.close_reason() { return Err(e.into()); }
-        ensure!(rc_net::net::is_file_path_allowed(conn), "{PATH_ERR}");
         Ok(())
     };
     check()?;
-    let path = path_disallowed(conn);
-    tokio::pin!(path);
-    let first = tokio::time::timeout_at(deadline, recv_io(cancel, &mut path, read_msg(recv)))
+    let first = tokio::time::timeout_at(deadline, recv_io(cancel, read_msg(recv)))
         .await.context("等待文件传输请求超时")??;
     let (batch_id, entries) = match first {
         WireMsg::TextPush { text } => {
             validate_text(&text)?;
             check()?;
             on_text(&text)?;
-            tokio::time::timeout_at(deadline, recv_io(cancel, &mut path, write_msg(send, &WireMsg::BatchDone)))
+            tokio::time::timeout_at(deadline, recv_io(cancel, write_msg(send, &WireMsg::BatchDone)))
                 .await.context("发送文本接收确认超时")??;
             let _ = send.finish();
             let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
@@ -694,7 +716,7 @@ where
     }
 
     check()?;
-    recv_io(cancel, &mut path, write_msg(send, &WireMsg::ResumeReply { offsets: offsets.clone() })).await?;
+    recv_io(cancel, write_msg(send, &WireMsg::ResumeReply { offsets: offsets.clone() })).await?;
 
     let files_total = entries.iter().filter(|e| !e.is_dir).count() as u32;
     let bytes_total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
@@ -746,7 +768,7 @@ where
             let mut remaining = entry.size - off;
             while remaining > 0 {
                 let want = (remaining as usize).min(buf.len());
-                let n = recv_io(cancel, &mut path, async {
+                let n = recv_io(cancel, async {
                     match recv.read(&mut buf[..want]).await {
                         Err(iroh::endpoint::ReadError::Reset(code)) if code == CANCEL_STREAM_CODE.into() => Err(ReceiveCancelled.into()),
                         res => Ok(res?),
@@ -761,7 +783,7 @@ where
                 bytes_done += n as u64;
 
                 if last_ack.elapsed() >= ACK_INTERVAL {
-                    recv_io(cancel, &mut path, write_msg(send, &WireMsg::ProgressAck { bytes_done, files_done })).await?;
+                    recv_io(cancel, write_msg(send, &WireMsg::ProgressAck { bytes_done, files_done })).await?;
                     apply_ack(&mut meter, &mut snap, bytes_done, files_done, on_snap);
                     last_ack = Instant::now();
                 }
@@ -783,16 +805,16 @@ where
             }
             saved_files[idx] = Some(target);
             files_done += 1;
-            recv_io(cancel, &mut path, write_msg(send, &WireMsg::ProgressAck { bytes_done, files_done })).await?;
+            recv_io(cancel, write_msg(send, &WireMsg::ProgressAck { bytes_done, files_done })).await?;
             apply_ack(&mut meter, &mut snap, bytes_done, files_done, on_snap);
             last_ack = Instant::now();
         }
         // This is a new control exchange; completed large files may take longer than 35 s.
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            match recv_io(cancel, &mut path, read_msg_or_cancel(recv)).await? {
+            match recv_io(cancel, read_msg_or_cancel(recv)).await? {
                 WireMsg::BatchDone => {
                     check()?;
-                    recv_io(cancel, &mut path, write_msg(send, &WireMsg::BatchDone)).await
+                    recv_io(cancel, write_msg(send, &WireMsg::BatchDone)).await
                 }
                 WireMsg::BatchCancel => Err(ReceiveCancelled.into()),
                 _ => bail!("无效的文件传输结束消息"),
@@ -835,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_dial_errors_fail_once_and_allow_manual_retry() {
-        for err in [DialError::Transient("offline".into()), DialError::Fatal("denied".into())] {
+        for err in [DialError::Transient("offline".into()), DialError::Transient(PATH_ERR.into()), DialError::Fatal("denied".into())] {
             let mut calls = 0;
             let mut snaps = Vec::new();
             let result = send_batch(|| { calls += 1; std::future::ready(Err(err.clone())) },
@@ -846,6 +868,80 @@ mod tests {
             assert_eq!(snaps.iter().map(|s| s.phase).collect::<Vec<_>>(), [Phase::Preparing, Phase::Failed]);
             assert!(snaps.last().unwrap().can_retry);
         }
+    }
+
+    #[test]
+    fn dial_classification_distinguishes_path_loss_from_policy_denials() {
+        use iroh::endpoint::{ApplicationClose, ReadError, ReadExactError};
+        for code in [CLOSE_NO_DIRECT, CLOSE_HANDOFF, CLOSE_DENIED, CLOSE_NOT_MET, CLOSE_LOCKED, CLOSE_DISCONNECTED] {
+            let close = ApplicationClose { error_code: code.into(), reason: Default::default() };
+            let error = anyhow::Error::from(ReadExactError::from(ReadError::ConnectionLost(
+                ConnectionError::ApplicationClosed(close)))).context("identity");
+            let result = classify_dial_error(&error);
+            assert_eq!(result.to_string(), close_code_message(code.into()));
+            assert_eq!(matches!(result, DialError::Transient(_)), matches!(code, CLOSE_NO_DIRECT | CLOSE_HANDOFF));
+        }
+        for cause in [ConnectionError::LocallyClosed, ConnectionError::Reset, ConnectionError::TimedOut] {
+            assert!(matches!(classify_dial_error(&anyhow::Error::from(cause).context("dial")), DialError::Transient(_)));
+        }
+        assert!(matches!(classify_dial_error(&anyhow!(PATH_ERR).context("wait")), DialError::Transient(m) if m == PATH_ERR));
+    }
+
+    #[tokio::test]
+    async fn admitted_path_loss_and_redial_timeout_resume_the_partial_file() {
+        let (ep, host, target) = loopback_pair().await;
+        let tmp = std::env::temp_dir().join(format!("rc-files-no-direct-{}", TransferJobSnapshot::now_ms()));
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let src = tmp.join("data.bin");
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+        let batch = [3; 16];
+        let part = part_path(&dst, &batch, 0);
+        let offset = 32768;
+        let mut calls = 0;
+        let mut snaps = Vec::new();
+        let send = send_batch(|| {
+            calls += 1;
+            let timeout = calls == 2;
+            let target = target.clone();
+            let ep = &ep;
+            async move {
+                if timeout { return Err(classify_dial_error(&anyhow!(PATH_ERR))); }
+                let conn = connect(ep, target).await?;
+                admit_outbound(&conn, "test-file-proof").await?;
+                Ok(conn)
+            }
+        }, "p".into(), "s".into(), batch, collect_sources(&[src]).unwrap(), CancellationToken::new(),
+            |s| snaps.push(s));
+        let peer = async {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            assert_eq!(admit_inbound(&conn).await.unwrap(), "test-file-proof");
+            let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_msg(&mut rx).await.unwrap(), WireMsg::BatchHeader { batch_id, .. } if batch_id == batch));
+            write_msg(&mut tx, &WireMsg::ResumeReply { offsets: vec![0] }).await.unwrap();
+            let mut prefix = vec![0; offset];
+            rx.read_exact(&mut prefix).await.unwrap();
+            std::fs::write(&part, prefix).unwrap();
+            conn.close(CLOSE_NO_DIRECT.into(), PATH_ERR.as_bytes());
+
+            let conn = host.accept().await.unwrap().await.unwrap();
+            assert_eq!(admit_inbound(&conn).await.unwrap(), "test-file-proof");
+            recv_batch(&conn, "p".into(), "r".into(), &dst, &RecvTracker::default(), CancellationToken::new(),
+                |_| {}, |_| Ok(())).await.unwrap()
+        };
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(15),
+            async { tokio::join!(send, peer) }).await.unwrap();
+        assert_eq!(sent.unwrap().phase, Phase::Completed);
+        assert!(matches!(received, RecvOutcome::Files(s) if s.phase == Phase::Completed));
+        assert_eq!(calls, 3);
+        let errors: Vec<_> = snaps.iter().filter(|s| s.phase == Phase::Reconnecting)
+            .map(|s| s.error_message.as_deref()).collect();
+        assert_eq!(errors, [Some(PATH_ERR), Some(PATH_ERR)]);
+        assert!(snaps.iter().any(|s| s.phase == Phase::Transferring && s.bytes_done == offset as u64));
+        assert_eq!(std::fs::read(dst.join("data.bin")).unwrap(), payload);
+        assert!(!part.exists());
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

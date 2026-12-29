@@ -241,7 +241,8 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 }
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
-    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec(), rc_proto::files::FILES_ALPN.to_vec()]);
+    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    iroh::endpoint::set_udp_relay_alpns([rc_proto::files::FILES_ALPN.to_vec()]);
     let mut bbr = Bbr3Config::default();
     bbr.loss_thresh(0.15)
         .probe_wait(Duration::from_millis(1500), Duration::from_millis(500));
@@ -693,7 +694,7 @@ pub enum PathKind {
     Direct,
     /// Through a self-hosted relay.
     Relay,
-    /// Through a public relay: fine for meeting, not for video.
+    /// Through a public relay: signaling only.
     Public,
 }
 
@@ -806,7 +807,7 @@ fn file_addr_allowed(addr: &TransportAddr) -> bool {
 }
 
 /// Only the selected path can authorize file data; an open backup path cannot.
-pub fn is_file_path_allowed(conn: &Connection) -> bool {
+fn is_file_path_allowed(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_selected() && file_addr_allowed(p.remote_addr()))
 }
 
@@ -1146,41 +1147,48 @@ mod tests {
     fn file_path_waits_for_selection_and_preserves_peer_close() {
         use iroh::endpoint::{RelayMode, presets, transports::{PathSelection, PathSelectionContext, PathSelector}};
 
-        #[derive(Debug, Default)]
-        struct SelectDirect(AtomicBool);
+        #[derive(Debug)]
+        struct SelectDirect;
         impl PathSelector for SelectDirect {
             fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
                 let mut choice = PathSelection::none();
-                if self.0.load(Ordering::Relaxed) && let Some(path) = ctx.paths().next() {
+                if let Some(path) = ctx.paths().next() {
                     choice.set(&path);
                 }
                 choice
             }
         }
 
+        #[derive(Debug)]
+        struct NeverSelect;
+        impl PathSelector for NeverSelect {
+            fn select(&self, _: &PathSelectionContext<'_>) -> PathSelection {
+                PathSelection::none()
+            }
+        }
+
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let client_gate = Arc::new(SelectDirect::default());
-            let builder = |gate: Arc<SelectDirect>| Endpoint::builder(presets::Minimal)
+            let client = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
-                .path_selector(gate);
-            let client = builder(client_gate.clone()).bind().await.unwrap();
+                .path_selector(Arc::new(SelectDirect))
+                .bind().await.unwrap();
             let alpn = rc_proto::files::FILES_ALPN;
-            let host = builder(Arc::default()).alpns(vec![alpn.to_vec()]).bind().await.unwrap();
+            let host = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+                .path_selector(Arc::new(NeverSelect))
+                .alpns(vec![alpn.to_vec()]).bind().await.unwrap();
             let target = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
             let (out, incoming) = tokio::join!(client.connect(target, alpn), async {
                 host.accept().await.unwrap().await.unwrap()
             });
             let out = out.unwrap();
             assert!(has_direct_path(&out));
-            let denied = wait_file_path_allowed(&out, Duration::from_millis(20)).await.unwrap_err();
-            assert_eq!(denied.to_string(), FILE_PATH_ERR);
-
-            let (upgraded, ()) = tokio::join!(wait_file_path_allowed(&out, FILE_PATH_UPGRADE_GRACE), async {
-                tokio::task::yield_now().await;
-                client_gate.0.store(true, Ordering::Relaxed);
-            });
-            upgraded.unwrap();
+            wait_file_path_allowed(&out, FILE_PATH_UPGRADE_GRACE).await.unwrap();
             wait_file_path_allowed(&out, Duration::ZERO).await.unwrap();
+
+            assert!(has_direct_path(&incoming));
+            let denied = wait_file_path_allowed(&incoming, Duration::from_millis(20)).await.unwrap_err();
+            assert_eq!(denied.to_string(), FILE_PATH_ERR);
 
             // The same selected loopback socket can be direct or a plugin relay.
             // Query the observed peer AND socket, never the local-looking address alone.

@@ -2105,6 +2105,11 @@ pub fn set_fast_failover_alpns(alpns: impl IntoIterator<Item = Vec<u8>>) {
     crate::socket::set_fast_failover_alpns(alpns.into_iter().collect());
 }
 
+/// Sets the ALPNs whose connections keep the relay UDP fast path alive, process-wide.
+pub fn set_udp_relay_alpns(alpns: impl IntoIterator<Item = Vec<u8>>) {
+    crate::socket::set_udp_relay_alpns(alpns.into_iter().collect());
+}
+
 /// Environment variable to force the use of staging relays.
 pub const ENV_FORCE_STAGING_RELAYS: &str = "IROH_FORCE_STAGING_RELAYS";
 
