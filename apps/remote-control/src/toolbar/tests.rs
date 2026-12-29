@@ -761,6 +761,13 @@ fn more_disconnect_and_minimize_defer_window_effects() {
 
     assert_eq!(run_mon_action(&mut st, MonAction::MoreDisconnect), MonEffect::Disconnect);
     assert!(st.more_menu && st.more_guide);
+
+    st.monitor_menu = true;
+    assert_eq!(
+        run_mon_action(&mut st, MonAction::Detach("d1".into(), "Display 1".into(), false)),
+        MonEffect::Detach("d1".into(), "Display 1".into(), false),
+    );
+    assert!(!st.monitor_menu);
 }
 
 fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {

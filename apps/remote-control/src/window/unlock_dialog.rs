@@ -466,14 +466,37 @@ fn reset_caret(hwnd: HWND, d: &mut DialogData) {
     }
 }
 
+struct DrawnFrame {
+    canvas: Canvas,
+    at: (i32, i32),
+    card: [f32; 4],
+    scale: f32,
+    edge: ([f32; 3], f32),
+    shadow: (f32, f32, f32),
+    opacity: f32,
+    moving: bool,
+}
+
 fn present(hwnd: HWND) {
     let ctx = super::ui_ctx();
-    let Ok(mut d) = ctx.unlock.data.try_borrow_mut() else { return };
-    if d.size.0 <= 1 || d.size.1 <= 1 {
-        return;
-    }
-    let moving = draw(hwnd, &mut d);
-    if !moving {
+    let frame = {
+        let Ok(mut d) = ctx.unlock.data.try_borrow_mut() else { return };
+        if d.size.0 <= 1 || d.size.1 <= 1 {
+            return;
+        }
+        draw(hwnd, &mut d)
+    };
+    frame.canvas.present_card_layered(
+        hwnd,
+        frame.at,
+        frame.card,
+        RADIUS,
+        frame.scale,
+        frame.edge,
+        frame.shadow,
+        frame.opacity,
+    );
+    if !frame.moving {
         unsafe { let _ = KillTimer(Some(hwnd), TIMER_ANIM); }
     }
 }
@@ -511,8 +534,8 @@ fn show_dialog(owner: HWND, status: Option<&str>, is_error: bool) {
                 );
             }
         }
-        draw(dlg, &mut d);
     }
+    present(dlg);
 
     unsafe {
         if !was_visible {
@@ -682,7 +705,7 @@ fn paste_clipboard(dlg: HWND) {
     present(dlg);
 }
 
-fn draw(hwnd: HWND, d: &mut DialogData) -> bool {
+fn draw(hwnd: HWND, d: &mut DialogData) -> DrawnFrame {
     let (scale, opacity, moving) = d.motion();
     if !moving {
         d.anim = None;
@@ -841,8 +864,16 @@ fn draw(hwnd: HWND, d: &mut DialogData) -> bool {
     c.text(&ok_r, tr("解锁", "Unlock"), f_body, p_fg, true);
 
     let card = [g.x(0.0), g.y(0.0), g.x(WIDTH), g.y(HEIGHT)];
-    c.present_card_layered(hwnd, d.at, card, RADIUS, g.k, lk.edge, lk.shadow, opacity);
-    moving
+    DrawnFrame {
+        canvas: c,
+        at: d.at,
+        card,
+        scale: g.k,
+        edge: lk.edge,
+        shadow: lk.shadow,
+        opacity,
+        moving,
+    }
 }
 
 fn tail_fitting<'a>(c: &Canvas, s: &'a str, font: windows::Win32::Graphics::Gdi::HFONT, max_w: i32) -> &'a str {
@@ -972,6 +1003,7 @@ unsafe fn dlg_proc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let nx = start_at.0 + (cur.x - start_pt.x);
                     let ny = start_at.1 + (cur.y - start_pt.y);
                     d.at = (nx, ny);
+                    drop(d);
                     unsafe {
                         let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                     }

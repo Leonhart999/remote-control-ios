@@ -1023,7 +1023,7 @@ fn submit_mon_create(st: &mut State) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Toolbar(Part), Minimize, Disconnect }
+pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Detach(String, String, bool), Toolbar(Part), Minimize, Disconnect }
 
 /// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
 pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
@@ -1046,13 +1046,12 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             return MonEffect::Select(index);
         }
         MonAction::Detach(id, label, private) => {
-            crate::view::detach_display(id, label, private);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
-            window::request_remote_windows(false);
+            return MonEffect::Detach(id, label, private);
         }
         MonAction::CloseVirtual(id) => {
             if st.mon_closing.contains(&id) || crate::view::detached_displays().contains(&id) {
@@ -1954,6 +1953,11 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     Some(MonEffect::Select(index)) => {
                         window::select_monitor_index(index);
                         if !window::detached() { window::request_remote_windows(false); }
+                        changed();
+                    }
+                    Some(MonEffect::Detach(id, label, private)) => {
+                        crate::view::detach_display(id, label, private);
+                        window::request_remote_windows(false);
                         changed();
                     }
                     Some(MonEffect::Minimize) => {
