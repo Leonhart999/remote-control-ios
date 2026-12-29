@@ -1011,7 +1011,7 @@ pub(crate) fn current_tab_strip() -> Option<TabStrip> {
         let screens = super::displays::tab_monitor_labels();
         if screens.is_empty() { return None; }
         let active = SessionId(0);
-        let tab = TabItem { id: active, title: super::name(), tone: viewer.toolbar.tone(), screens };
+        let tab = TabItem { id: active, title: super::name(), screens };
         return Some(TabStrip { tabs: vec![tab], active });
     };
     TAB_HOST.with_borrow(|host| {
@@ -1023,7 +1023,7 @@ pub(crate) fn current_tab_strip() -> Option<TabStrip> {
             let s = host.workspace.session(sid)?;
             let title = s.state.get().map(|st| st.title.lock().unwrap().clone()).unwrap_or_default();
             let screens = ViewerWindowHandle(s.clone()).with(super::displays::tab_monitor_labels);
-            tabs.push(TabItem { id: sid, title, tone: s.toolbar.tone(), screens });
+            tabs.push(TabItem { id: sid, title, screens });
         }
         Some(TabStrip { tabs, active })
     })

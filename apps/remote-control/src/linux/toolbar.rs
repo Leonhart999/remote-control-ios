@@ -91,12 +91,6 @@ pub(crate) struct ToolbarSession {
     open_files_popup: AtomicBool,
 }
 
-impl ToolbarSession {
-    pub(crate) fn tone(&self) -> Tone {
-        self.info.lock().unwrap().tone
-    }
-}
-
 pub fn info() -> Info {
     window::current_instance().toolbar.info.lock().unwrap().clone()
 }
@@ -425,7 +419,7 @@ struct TabGroup {
 fn tab_groups(p: &egui::Painter) -> Vec<TabGroup> {
     let measure = |s: &str, size| p.layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::WHITE).size().x.ceil();
     window::session_tabs().into_iter().map(|tab| {
-        let name_w = 26.0 + measure(&tab.title, 13.0).clamp(32.0, 130.0);
+        let name_w = 18.0 + measure(&tab.title, 13.0).clamp(32.0, 130.0);
         let chip_widths: Vec<_> = tab.chips.iter().map(|c| measure(&c.label, 12.0) + 12.0).collect();
         let width = name_w + chip_widths.iter().sum::<f32>() + 26.0;
         TabGroup { tab, name_w, chip_widths, width }
@@ -513,13 +507,24 @@ impl SessionTabs {
             self.dock_tabs.push((id, tab.intersect(content.clip_rect()), close.left()));
             let body = content.interact(hit, Id::new(("session-tab", id)), Sense::click_and_drag());
             let cross = content.interact(close, Id::new(("close-tab", id)), Sense::click());
+            let is_active = id == active;
+            let tab_hot = body.hovered() || cross.hovered() || content.rect_contains_pointer(tab);
             let p = content.painter();
             let tab_r = CornerRadius::same((tab.height().min(tab.width()) * 0.5).round() as u8);
-            p.rect_filled(tab, tab_r, if id == active { pal.open_for(on_glass) } else { pal.chip_bg_for(on_glass) });
-            let dot = match g.tab.tone { Tone::Good => pal.green, Tone::Fair => pal.amber, Tone::Bad => pal.red };
-            p.circle_filled(Pos2::new(tab.left() + 10.0, tab.center().y), 3.0, dot);
-            let label = single_line(p, &g.tab.title, FontId::proportional(13.0), pal.text, g.name_w - 23.0);
-            p.galley(Pos2::new(hit.left() + 18.0, hit.center().y - label.size().y * 0.5), label, pal.text);
+            if is_active {
+                let (bg, rim) = match (on_glass, pal.light) {
+                    (false, false) => (Color32::from_rgb(0x34, 0x38, 0x46), Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                    (false, true) => (Color32::WHITE, Color32::from_rgba_unmultiplied(0, 0, 0, 26)),
+                    (true, false) => (Color32::from_rgba_unmultiplied(255, 255, 255, 51), Color32::from_rgba_unmultiplied(255, 255, 255, 51)),
+                    (true, true) => (Color32::from_rgba_unmultiplied(255, 255, 255, 224), Color32::from_rgba_unmultiplied(0, 0, 0, 26)),
+                };
+                p.rect(tab, tab_r, bg, Stroke::new(1.0, rim), StrokeKind::Inside);
+            } else if tab_hot {
+                p.rect_filled(tab, tab_r, pal.hover_for(on_glass));
+            }
+            let title_fg = if is_active { pal.text } else if tab_hot { pal.text2 } else { pal.text3 };
+            let label = single_line(p, &g.tab.title, FontId::proportional(13.0), title_fg, g.name_w - 15.0);
+            p.galley(Pos2::new(hit.left() + 10.0, hit.center().y - label.size().y * 0.5), label, title_fg);
             let mut chip_x = hit.right();
             for (i, (chip, &width)) in g.tab.chips.iter().zip(&g.chip_widths).enumerate() {
                 let r = Rect::from_min_size(Pos2::new(chip_x, tab.top() + 2.0), vec2(width, tab.height() - 4.0));
@@ -532,12 +537,16 @@ impl SessionTabs {
                     chip_id = chip_id.with(chip.index);
                 }
                 let resp = content.interact(r, chip_id, sense);
-                let selected = chip.active && id == active;
+                let selected = chip.active && is_active;
                 if selected || (resp.hovered() && !chip.locked_by_privacy) {
                     let chip_r = CornerRadius::same((r.height().min(r.width()) * 0.5).round() as u8);
                     p.rect_filled(r, chip_r, if selected { pal.chip_on } else { pal.chip_hover_for(on_glass) });
                 }
-                let fg = if selected { pal.chip_on_fg } else if chip.locked_by_privacy { pal.text3 } else { pal.text2 };
+                let fg = if selected { pal.chip_on_fg }
+                    else if chip.locked_by_privacy { pal.text3 }
+                    else if resp.hovered() { pal.text }
+                    else if is_active { pal.text2 }
+                    else { pal.text3 };
                 p.text(r.center(), Align2::CENTER_CENTER, &chip.label, FontId::proportional(12.0), fg);
                 self.dragging |= resp.dragged_by(egui::PointerButton::Primary);
                 if can_drag && resp.drag_stopped_by(egui::PointerButton::Primary)
@@ -552,7 +561,8 @@ impl SessionTabs {
                 let close_r = CornerRadius::same((close.height().min(close.width()) * 0.5).round() as u8);
                 p.rect_filled(close, close_r, pal.chip_hover_for(on_glass));
             }
-            p.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), pal.text2);
+            let close_fg = if cross.hovered() { pal.text } else if is_active || tab_hot { pal.text2 } else { pal.text3 };
+            p.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), close_fg);
             if cross.clicked() || cross.middle_clicked() || body.middle_clicked() {
                 window::tab_action(TabAction::Close(id));
             } else if body.clicked() && id != active {

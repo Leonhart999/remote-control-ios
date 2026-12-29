@@ -504,7 +504,7 @@ fn group_title(tab: &TabItem) -> &str {
 fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
     let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
     let screens: i32 = tab.screens.iter().map(|s| c.text_width(&s.label, f) + px(16)).sum();
-    px(48) + name + screens
+    px(40) + name + screens
 }
 
 fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) -> i32 {
@@ -526,7 +526,7 @@ fn draw_groups(
     if space < px(64) || strip.tabs.is_empty() { return row; }
     let hosted = strip.active.0 != 0;
     // Budget for numbered screens before resorting to a device viewport.
-    let compact_width = |tab: &TabItem| px(84) + px(22) * tab.screens.len() as i32;
+    let compact_width = |tab: &TabItem| px(76) + px(22) * tab.screens.len() as i32;
     let minimum = strip.tabs.iter().map(compact_width).max().unwrap_or(0);
     let required: i32 = strip.tabs.iter().map(|tab| compact_width(tab) + gap).sum();
     let add = hosted && space >= minimum + px(30) && (required > space + gap || required + px(30) <= space + gap);
@@ -555,6 +555,7 @@ fn draw_groups(
     let top = px(4);
     let bottom = h - top;
     let glass = c.is_glass();
+    let light = theme::viewer_light();
     let hover = p.hover.filter(|_| p.live && !drag.is_some_and(|d| d.active && d.display_id.is_some()));
     let sw = (p.pf)(1.15);
     for (offset, (tab, width)) in tabs.iter().zip(widths).enumerate() {
@@ -565,12 +566,34 @@ fn draw_groups(
         let hot = hover == Some(Hot::Tab(tab.id)) || hover == Some(close)
             || matches!(hover, Some(Hot::Screen(id, _)) if id == tab.id);
         let dragged = drag.filter(|d| d.active && d.session_id == tab.id);
-        let color = if active { pal.primary } else { pal.text };
-        let alpha = if active { 0.14 } else if hot { 0.10 } else { 0.045 };
-        let outline = dragged.is_some_and(|d| d.display_id.is_none()).then(|| (rgb(pal.primary), 1.0, 1));
+        let drag_outline = dragged.is_some_and(|d| d.display_id.is_none()).then(|| (rgb(pal.primary), 1.0, 1));
+        let (fill, rim) = if active {
+            if glass {
+                if light {
+                    (Some((rgb(0xffffff), 0.88)), Some((rgb(0x000000), 0.10, 1)))
+                } else {
+                    (Some((rgb(0xffffff), 0.20)), Some((rgb(0xffffff), 0.20, 1)))
+                }
+            } else if light {
+                (Some((rgb(0xffffff), 1.0)), Some((rgb(0x000000), 0.10, 1)))
+            } else {
+                (Some((rgb(0x343846), 1.0)), Some((rgb(0xffffff), 0.14, 1)))
+            }
+        } else if hot {
+            let f = if glass {
+                (rgb(pal.glass_hover.0), pal.glass_hover.1 * 0.75)
+            } else {
+                (rgb(pal.text), if light { 0.06 } else { 0.07 })
+            };
+            (Some(f), None)
+        } else {
+            (None, None)
+        };
+        let outline = drag_outline.or(rim);
         let group_r = (group.right - group.left).min(group.bottom - group.top) / 2;
-        c.round_alpha(&group, group_r, Some((rgb(color), alpha)), outline);
-        c.circle(x + px(10), cy, px(3).max(2), Some(rgb(tone_color(tab.tone, pal))), None);
+        if fill.is_some() || outline.is_some() {
+            c.round_alpha(&group, group_r, fill, outline);
+        }
         let cr = rect(group.right - px(22), cy - px(9), group.right - px(4), cy + px(9));
         if hosted {
             if hover == Some(close) {
@@ -583,7 +606,7 @@ fn draw_groups(
                     c.round(&cr, cr_r, Some(rgb(bg)), None);
                 }
             }
-            let fg = rgb(if hover == Some(close) { pal.text } else if hot || active { pal.text3 }
+            let fg = rgb(if hover == Some(close) { pal.text } else if active { pal.text2 } else if hot { pal.text3 }
                 else { mix(pal.text3, pal.bar_bg, 0.38) });
             let cx = (cr.left + cr.right) as f32 / 2.0;
             let y = cy as f32;
@@ -593,7 +616,7 @@ fn draw_groups(
             row.hits.push((close, cr));
         }
 
-        let text_l = x + px(18);
+        let text_l = x + px(10);
         let end = if hosted { cr.left - px(3) } else { group.right - px(4) };
         let room = end - text_l;
         let screens = &tab.screens;
@@ -604,7 +627,8 @@ fn draw_groups(
         let visible = n.min(screen_width / px(22));
         let mut sx = if visible > 0 { end - screen_width } else { end };
         let title = rect(text_l, top, sx - px(3), bottom);
-        c.text(&title, group_title(tab), p.font, rgb(if active || hot { pal.text } else { pal.text2 }), false);
+        let title_fg = if active { pal.text } else if hot { pal.text2 } else { pal.text3 };
+        c.text(&title, group_title(tab), p.font, rgb(title_fg), false);
 
         let selected = screens.iter().position(|s| s.active).unwrap_or(0);
         let first = (selected + 1).saturating_sub(visible as usize);
@@ -620,11 +644,21 @@ fn draw_groups(
                 let tint = rgb(pal.primary);
                 let alpha = if drag.detached_zone { 0.38 } else { 0.18 };
                 c.round_alpha(&r, chip_r, Some((tint, alpha)), Some((tint, 1.0, 1)));
-            } else if selected || (enabled && hover == Some(key)) {
-                let alpha = if selected { 0.32 } else if p.pressed == Some(key) { 0.23 } else { 0.14 };
-                c.round_alpha(&r, chip_r, Some((rgb(if selected { pal.primary } else { pal.text }), alpha)), None);
+            } else if selected {
+                c.round_alpha(&r, chip_r, Some((rgb(pal.chip_on), 1.0)), None);
+            } else if enabled && hover == Some(key) {
+                let (col, alpha) = if glass {
+                    if p.pressed == Some(key) { pal.glass_down } else { pal.glass_chip_hover }
+                } else {
+                    (pal.text, if p.pressed == Some(key) { 0.18 } else { 0.10 })
+                };
+                c.round_alpha(&r, chip_r, Some((rgb(col), alpha)), None);
             }
-            let fg = if !enabled { pal.text3 } else if selected || hover == Some(key) { pal.text } else { pal.text2 };
+            let fg = if selected { pal.chip_on_fg }
+                else if !enabled { pal.text3 }
+                else if hover == Some(key) { pal.text }
+                else if active { pal.text2 }
+                else { pal.text3 };
             let number;
             let label = if compact { number = (screen.index + 1).to_string(); &number } else { &screen.label };
             c.text(&r, label, p.font, rgb(fg), true);
@@ -673,7 +707,7 @@ fn sparse_caption_hits_use_the_original_roster_index() {
     let look = super::tests::test_look();
     let detached = [look.monitor_list[1].id.clone()].into();
     let screens = crate::viewer_menu::monitor_tab_labels(&look.monitor_list, 0, false, &detached, |_, _| false);
-    let strip = TabStrip { active: id, tabs: vec![TabItem { id, title: "Host".into(), tone: Tone::Good, screens }] };
+    let strip = TabStrip { active: id, tabs: vec![TabItem { id, title: "Host".into(), screens }] };
     let mut canvas = Canvas::offscreen(2560, CAPTION, rgb(PAL_DARK.bar_bg));
     let (hits, _) = draw_tabbed_caption(HWND::default(), &mut canvas, &|x| x, &|x| x, &PAL_DARK, &look, Some(&strip));
     let indices: Vec<_> = hits.iter().filter_map(|(hot, _)| match hot {

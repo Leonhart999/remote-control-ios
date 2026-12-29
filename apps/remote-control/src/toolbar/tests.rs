@@ -978,7 +978,6 @@ fn test_strip(n: u64) -> TabStrip {
         tabs: (1..=n).map(|i| TabItem {
             id: SessionId(i),
             title: format!("Host {i}"),
-            tone: Tone::Good,
             screens: Vec::new(),
         }).collect(),
     }

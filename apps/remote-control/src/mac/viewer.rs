@@ -42,7 +42,7 @@ use objc2_app_kit::{
     NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSModalResponseCancel,
     NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
     NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField,
-    NSControlSize, NSForegroundColorAttributeName, NSGestureRecognizerState, NSPanGestureRecognizer,
+    NSControlSize, NSGestureRecognizerState, NSPanGestureRecognizer,
     NSSegmentedControl, NSSegmentSwitchTracking, NSSlider, NSStackView,
     NSTextAlignment,
     NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
@@ -50,7 +50,7 @@ use objc2_app_kit::{
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSet, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString, NSURL};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
@@ -1677,7 +1677,6 @@ struct TargetState {
     owner: Owner,
     sessions: RefCell<Vec<HostMenus>>,
     display_tabs: RefCell<DisplayTabs>,
-    tab_tone: Cell<Option<crate::toolbar::Tone>>,
     title_label: RefCell<Option<Retained<NSTextField>>>,
     status_wrap: RefCell<Option<Retained<NSView>>>,
     status_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -3976,14 +3975,8 @@ fn macviewer_fullscreen_exit_wakes_after_transition_and_cursor_are_published() {
 }
 
 /// Each device owns its accessory, even when another device is the selected tab.
-fn update_display_tabs(win: &NSWindow, target: &Target, native_tab: bool, tone: crate::toolbar::Tone) {
+fn update_display_tabs(win: &NSWindow, target: &Target, native_tab: bool) {
     if window::detached() { return; }
-    if native_tab && target.ivars().tab_tone.replace(Some(tone)) != Some(tone) {
-        let name = NSString::from_str(&format!("● {}", window::name()));
-        let title = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &name);
-        unsafe { title.addAttribute_value_range(NSForegroundColorAttributeName, &status_color(tone), NSRange::new(0, 1)); }
-        win.tab().setAttributedTitle(Some(&title));
-    }
     let (current, list) = window::monitors_list();
     let can_switch = window::other_displays_selectable(&list);
     let detached_ids = crate::view::detached_displays();
@@ -4067,7 +4060,7 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     }
     win.setTitle(&NSString::from_str(&title));
     let native_tab = !detached && win.tabGroup().is_some_and(|g| g.isTabBarVisible());
-    update_display_tabs(win, target, native_tab, info.tone);
+    update_display_tabs(win, target, native_tab);
 
     let notice: Option<String> = if let Some(why) = &info.closed {
         Some(why.clone())
@@ -4673,7 +4666,7 @@ fn poll_window(group: &mut GroupWindows, minimize: Option<bool>) {
         if !selected {
             if changed { clear_current_picture(); }
             if instance.viewer.chrome_dirty.swap(false, Ordering::AcqRel) || changed {
-                update_display_tabs(&win, &target, true, crate::toolbar::info().tone);
+                update_display_tabs(&win, &target, true);
             }
             if let Some(on) = minimize { group.requested = on; }
             tab.release();

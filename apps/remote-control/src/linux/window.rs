@@ -462,7 +462,6 @@ pub(crate) fn bound_handle() -> Option<ViewerWindowHandle> {
 pub(crate) struct SessionTab {
     pub id: SessionId,
     pub title: String,
-    pub tone: crate::toolbar::Tone,
     pub chips: Vec<crate::viewer_menu::MonitorChip>,
     pub can_popout: bool,
 }
@@ -478,7 +477,7 @@ pub(crate) fn session_tabs() -> Vec<SessionTab> {
             crate::viewer_menu::monitor_tab_labels(&monitors.1, monitors.0, false, &crate::view::detached_displays(), |_, active| locked && !active)
         };
         let can_popout = chips.len() > 1 && crate::view::can_detach_display();
-        SessionTab { id, title: name(), tone: instance.toolbar.tone(), chips, can_popout }
+        SessionTab { id, title: name(), chips, can_popout }
     };
     if current.session_id.load(Ordering::Acquire) == 0 {
         return vec![tab(SessionId(0))];

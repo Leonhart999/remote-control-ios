@@ -382,7 +382,6 @@ pub(super) enum Hot {
 pub(crate) struct TabItem {
     pub id: crate::tabs::SessionId,
     pub title: String,
-    pub tone: Tone,
     pub screens: Vec<crate::viewer_menu::MonitorChip>,
 }
 
@@ -826,8 +825,6 @@ pub(crate) struct ToolbarInstance {
 }
 
 impl ToolbarInstance {
-    pub(crate) fn tone(&self) -> Tone { self.info.lock().unwrap().tone }
-
     #[cfg(test)]
     pub(crate) fn badge(&self) -> String { self.info.lock().unwrap().badge.clone() }
 
